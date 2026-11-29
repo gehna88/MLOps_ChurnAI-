@@ -15,7 +15,7 @@ IMAGE ?= churnai
 TAG ?= local
 
 .DEFAULT_GOAL := help
-.PHONY: help setup lint format test test-fast coverage profile data tune train shap-backfill compare ab-fetch ab-online simulate-batches drift-study pipeline serve mlflow-ui docker-build docker-run check clean clean-artifacts
+.PHONY: help setup lint format test test-fast coverage profile data tune train shap-backfill compare ab-fetch ab-online simulate-batches drift-study drift-loop ab-promote latency-report pipeline serve mlflow-ui docker-build docker-run check clean clean-artifacts
 
 help:
 	@echo "ChurnAI - available targets:"
@@ -36,6 +36,9 @@ help:
 	@echo "  simulate-batches drifted future-year batches in data/batches for the drift study"
 	@echo "  drift-study      sequential drift study: graphs per step, MLflow data-drift runs"
 	@echo "                   (DRIFT_ARGS=\"--slices 10 --scenario natural --no-mlflow\")"
+	@echo "  drift-loop       drift alert -> retrain -> A/B test -> promote, on drifting traffic"
+	@echo "  ab-promote       promote the A/B challenger if it won (AB_ARGS=\"--url URL --dry-run\")"
+	@echo "  latency-report   per-route API latency from logs/latency.jsonl"
 	@echo "  pipeline         data + train"
 	@echo "  serve            run the API on http://$(HOST):$(PORT) - docs at /docs"
 	@echo "  mlflow-ui        browse experiments on http://127.0.0.1:$(MLFLOW_PORT)"
@@ -97,6 +100,18 @@ ab-online:
 simulate-batches:
 	$(PYTHON) -m churnai.pipelines.simulate_batches
 
+# The closed loop: a drift alert triggers a retrained challenger, an A/B test decides.
+drift-loop:
+	$(PYTHON) -m churnai.pipelines.drift_loop
+
+# Promote the challenger only if the A/B verdict is promote_B (local logs, or AB_ARGS="--url $$URL").
+ab-promote:
+	$(PYTHON) -m churnai.pipelines.ab_promote $(AB_ARGS)
+
+# Per-route latency (avg, p50/p95/p99, max, model time) from logs/latency.jsonl.
+latency-report:
+	$(PYTHON) -m churnai.pipelines.latency_report
+
 # Train on slice 1, then meet each next slice as new data: measure drift, plot, retrain.
 drift-study:
 	$(PYTHON) -m churnai.pipelines.drift_study $(DRIFT_ARGS)
@@ -112,11 +127,15 @@ mlflow-ui:
 
 # ----------------------------------------------------------------- docker ---
 # The image serves the drift study, so run it first if it is missing.
-docker-build: reports/drift_study/results.json
+docker-build: reports/drift_study/results.json models/ab/A.joblib
 	docker build --build-arg BUILD=$(TAG) -t $(IMAGE):$(TAG) .
 
 reports/drift_study/results.json:
 	$(PYTHON) -m churnai.pipelines.drift_study
+
+# The image runs the live A/B test, so it needs both variant bundles.
+models/ab/A.joblib:
+	$(PYTHON) -m churnai.pipelines.fetch_ab_bundles
 
 docker-run:
 	docker run --rm -p $(PORT):8000 $(IMAGE):$(TAG)

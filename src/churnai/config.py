@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from churnai.exceptions import ConfigError
 
@@ -32,7 +32,11 @@ ENV_OVERRIDES: dict[str, tuple[str, str]] = {
     "CHURNAI_MLFLOW_ARTIFACT_DIR": ("mlflow", "artifact_dir"),
     "CHURNAI_MODEL_DIR": ("paths", "model_dir"),
     "CHURNAI_AB_ENABLED": ("ab_test", "enabled"),
+    "CHURNAI_AB_SPLIT_PCT": ("ab_test", "split_pct"),
+    "CHURNAI_AB_PREDICTIONS_LOG": ("ab_test", "predictions_log"),
+    "CHURNAI_AB_FEEDBACK_LOG": ("ab_test", "feedback_log"),
     "CHURNAI_DRIFT_STUDY_DIR": ("drift_study", "output_dir"),
+    "CHURNAI_LATENCY_LOG": ("monitoring", "latency_log"),
 }
 
 
@@ -67,6 +71,9 @@ class TrainingConfig(_Frozen):
     primary_metric: str
     leakage_auc_threshold: float = Field(gt=0.5, le=1.0)
     threshold_metric: str
+    # Written by `make ab-promote` when a challenger wins its A/B test, and committed: training
+    # then keeps that candidate as champion instead of re-picking by CV score.
+    promoted_champion_file: Path = Path("configs/promoted_champion.yaml")
 
 
 class MlflowConfig(_Frozen):
@@ -93,6 +100,22 @@ class MonitoringConfig(_Frozen):
     drift_window_size: int = Field(ge=1)
     drift_min_samples: int = Field(ge=1)
     latency_window_size: int = Field(ge=1)
+    # Drift alerts: PSI above the warning threshold raises a warning, above the alert
+    # threshold a drift alert. Checked every `alert_check_every` scored rows.
+    psi_warning_threshold: float = Field(default=0.1, gt=0)
+    alert_check_every: int = Field(default=50, ge=1)
+    alert_cooldown_seconds: float = Field(default=300, ge=0)
+    alert_history_size: int = Field(default=100, ge=1)
+    # API latency: one JSON line per request in this file (null to switch it off), and a
+    # WARNING log line for any request slower than slow_request_ms.
+    latency_log: Path | None = Path("logs/latency.jsonl")
+    slow_request_ms: float = Field(default=1000, gt=0)
+
+    @model_validator(mode="after")
+    def _warning_below_alert(self) -> MonitoringConfig:
+        if self.psi_warning_threshold >= self.psi_alert_threshold:
+            raise ValueError("monitoring.psi_warning_threshold must be below psi_alert_threshold")
+        return self
 
 
 class ABTestConfig(_Frozen):
@@ -154,6 +177,21 @@ class DriftScenario(_Frozen):
         return self.mean_shift == 0 and self.spread == 0
 
 
+class DriftLoopConfig(_Frozen):
+    """The closed loop: drift alert -> retrain -> A/B test -> promote (``make drift-loop``)."""
+
+    experiment_name: str = "drift-loop"
+    # A registry of its own, so the loop never moves the aliases of the served model.
+    registered_model_name: str = "churnai-drift-loop"
+    output_dir: Path = Path("reports/drift_loop")
+    scenario: str = "gradual_drift"  # a drift_study scenario: how the traffic drifts
+    n_slices: int = Field(default=5, ge=3, le=20)  # S1 trains the champion; the rest is traffic
+    batch_size: int = Field(default=250, ge=10)  # customers per batch of live traffic
+    split_pct: int = Field(default=50, ge=1, le=99)  # share of A/B traffic sent to the challenger
+    # The smallest recall gain worth a promotion; fixed before the A/B test starts.
+    min_detectable_recall_diff: float = Field(default=0.10, gt=0, lt=1)
+
+
 class DriftStudyConfig(_Frozen):
     experiment_name: str
     output_dir: Path
@@ -202,6 +240,7 @@ class Settings(_Frozen):
     ab_test: ABTestConfig
     drift_simulation: DriftSimulationConfig
     drift_study: DriftStudyConfig
+    drift_loop: DriftLoopConfig = Field(default_factory=lambda: DriftLoopConfig())
 
     def resolve(self, relative: Path | str) -> Path:
         """Resolve a project-relative path against the project root."""

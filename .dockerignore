@@ -12,6 +12,7 @@
 !configs/models.yaml
 !scripts/healthcheck.py
 !models/model.joblib
+!models/ab/
 !data/raw/Customer-Churn-Records.csv
 !reports/drift_study/
 

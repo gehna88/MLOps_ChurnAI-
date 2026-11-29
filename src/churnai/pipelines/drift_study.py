@@ -54,6 +54,7 @@ from churnai.monitoring.drift_study import (
     make_slices,
     order_rows,
     resolve_model_spec,
+    step_alerts,
     summarise_slices,
 )
 from churnai.pipelines._cli import exit_with, run_cli
@@ -160,9 +161,13 @@ def _run_scenario(
                 result.stale_metrics["roc_auc"],
             )
 
+        alerts = step_alerts(steps)
+        for a in alerts:
+            logger.warning("[%s] %s alert at step %d (new slice S%d): %s",
+                           scenario.name, a["level"], a["step"], a["new_slice"], ", ".join(a["features"]))
         summary = [
             plots.plot_psi_over_time(steps, focus, warning, alert, scenario.name,
-                                     scenario_dir / SUMMARY_PLOTS[0]),
+                                     scenario_dir / SUMMARY_PLOTS[0], alerts=alerts),
             plots.plot_psi_heatmap(steps, warning, alert, scenario.name, scenario_dir / SUMMARY_PLOTS[1]),
             plots.plot_feature_trends(slice_summaries, focus, scenario.name, scenario_dir / SUMMARY_PLOTS[2]),
             plots.plot_performance(steps, scenario.name, scenario_dir / SUMMARY_PLOTS[3]),
@@ -172,7 +177,10 @@ def _run_scenario(
         for path in summary:
             tracker.log_artifact(path, PLOTS_ARTIFACT_PATH)
         first_drift = next((s["step"] for s in steps if s["drifted_features"]), None)
+        first_warning = next((a["step"] for a in alerts), None)
         tracker.log_metrics({"first_drift_step": float(first_drift or 0),
+                             "first_warning_step": float(first_warning or 0),
+                             "alerts": float(len(alerts)),
                              "max_psi": max(max(s["psi_vs_initial"].values()) for s in steps)})
 
     return {
@@ -180,6 +188,8 @@ def _run_scenario(
         "description": scenario.description,
         "params": {"mean_shift": scenario.mean_shift, "spread": scenario.spread, "noise": scenario.noise},
         "first_drift_step": first_drift,
+        "first_warning_step": first_warning,
+        "alerts": alerts,
         "slices": slice_summaries,
         "steps": steps,
         "plots": [p.relative_to(out_dir).as_posix() for p in summary],
@@ -223,6 +233,10 @@ def write_report(results: dict[str, Any], path: Path) -> Path:
             "",
             f"**Result:** drift (PSI > {alert:g}) first detected at step {first}." if first
             else f"**Result:** no feature crossed PSI {alert:g} at any step.",
+            "",
+            "**Alerts:** " + ("; ".join(
+                f"{a['level']} at step {a['step']} (S{a['new_slice']}: {', '.join(a['features'])})"
+                for a in scenario.get("alerts", [])) or "none raised."),
             "",
             "### Slices",
             "",

@@ -23,9 +23,12 @@ from sklearn.pipeline import Pipeline
 
 from churnai.exceptions import LeakageSuspectedError
 from churnai.features.preprocessing import build_pipeline
+from churnai.logging_utils import get_logger
 from churnai.models.bundle import POSITIVE_CLASS_INDEX
 from churnai.models.evaluation import compute_metrics, confusion, tune_threshold
 from churnai.models.factory import BuildContext, ModelSpec, build_estimator, resolved_params
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -113,9 +116,17 @@ class ModelTrainer:
         )
 
 
-def select_champion(results: list[CandidateResult], metric: str) -> CandidateResult:
+def select_champion(
+    results: list[CandidateResult], metric: str, promoted: str | None = None
+) -> CandidateResult:
+    """The best candidate by ``metric``, unless an A/B test promoted another one by name."""
     if not results:
         raise ValueError("No candidate results to select from")
+    if promoted:
+        winner = next((r for r in results if r.name == promoted), None)
+        if winner is not None:
+            return winner
+        logger.warning("Promoted champion '%s' is not a candidate; picking by %s", promoted, metric)
     return max(results, key=lambda r: r.score(metric))
 
 

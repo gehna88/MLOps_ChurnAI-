@@ -1,0 +1,75 @@
+# The drift -> retrain -> A/B -> promote loop, on a schedule or on demand.
+#
+# 1. Reads the live service's drift level (GET /drift/alerts) and A/B verdict (GET /ab/results).
+# 2. Runs `make drift-loop`: the champion serves drifting traffic until a drift alert, a
+#    challenger is retrained on the data seen so far, an A/B test splits the next traffic, and
+#    the challenger is promoted (MLflow aliases swap) only if it wins.
+# 3. Publishes the loop's report and timeline as an artifact and in the job summary.
+#
+# The live verdict is only reported (--dry-run). Promoting on the live service is a
+# deliberate step: `make ab-promote AB_ARGS="--url $URL"`, then merge to main to redeploy.
+name: Drift loop
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"  # Mondays 06:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drift-loop
+  cancel-in-progress: false
+
+jobs:
+  loop:
+    name: Drift -> retrain -> A/B test
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      SERVICE_URL: ${{ vars.SERVICE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+
+      - name: Install pinned dependencies
+        run: make setup
+
+      - name: Live drift level and A/B verdict
+        if: env.SERVICE_URL != ''
+        continue-on-error: true  # a sleeping or stopped service must not block the loop
+        run: |
+          {
+            echo "## Live service"
+            echo '```json'
+            curl -sf --max-time 120 "$SERVICE_URL/drift/alerts" \
+              | python -c "import json, sys; r = json.load(sys.stdin); print(json.dumps({'level': r['level'], 'alerts': r['alerts'][:3]}, indent=2))"
+            curl -sf --max-time 60 "$SERVICE_URL/ab/results" \
+              | python -c "import json, sys; r = json.load(sys.stdin); print(json.dumps({k: r.get(k) for k in ('variants', 'verdict', 'customers')}, indent=2))"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare data and train (picks the model configuration)
+        run: |
+          make data
+          make train
+
+      - name: Run the loop
+        run: make drift-loop
+
+      - name: Report
+        if: always()
+        run: |
+          [ -f reports/drift_loop/drift_loop.md ] && cat reports/drift_loop/drift_loop.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: drift-loop-report
+          path: reports/drift_loop/
+          if-no-files-found: ignore

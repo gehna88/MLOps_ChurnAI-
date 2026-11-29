@@ -57,6 +57,17 @@ monitoring:
   drift_window_size: 500
   drift_min_samples: 100
   latency_window_size: 1000
+  # Drift alerts: GET /drift/alerts, plus one WARNING (warning) or ERROR (drift) log line
+  # with event=drift_alert, which an Azure Monitor alert rule can email.
+  psi_warning_threshold: 0.1
+  alert_check_every: 50
+  alert_cooldown_seconds: 300
+  alert_history_size: 100
+  # API latency: every request is appended to latency_log as one JSON line (route, status,
+  # latency_ms, model_ms); set it to null to switch the file off. Requests slower than
+  # slow_request_ms are also logged at WARNING level as slow_request.
+  latency_log: logs/latency.jsonl
+  slow_request_ms: 1000
 
 ab_test:
   # Off by default: the API serves the champion alone until this is switched on.
@@ -89,6 +100,20 @@ drift_simulation:
     - {name: "2026_holdout", age_tilt: 0.0, germany_weight: 1.0, inactive_weight: 1.0, salary_growth: 0.0}
     - {name: "2027", age_tilt: 0.25, germany_weight: 2.0, inactive_weight: 1.0, salary_growth: 0.09}
     - {name: "2028", age_tilt: 0.35, germany_weight: 2.8, inactive_weight: 1.8, salary_growth: 0.115}
+
+drift_loop:
+  # `make drift-loop`: the champion serves drifting traffic until a drift alert fires, a
+  # challenger is retrained on the data seen so far, an A/B test splits the next traffic,
+  # and the challenger is promoted only if it wins. Uses its own MLflow registry entry.
+  experiment_name: drift-loop
+  registered_model_name: churnai-drift-loop
+  output_dir: reports/drift_loop
+  scenario: gradual_drift
+  n_slices: 5
+  batch_size: 250
+  split_pct: 50
+  # Promote only for a clear win: the A/B test is powered for a 10-point recall gain.
+  min_detectable_recall_diff: 0.10
 
 drift_study:
   # `make drift-study` (or POST /drift/study/run): the sequential drift study.

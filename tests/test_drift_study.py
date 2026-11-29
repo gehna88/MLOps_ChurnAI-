@@ -253,3 +253,13 @@ def test_publish_works_when_the_old_study_cannot_be_renamed(
     drift_study._publish(staging, final)
     assert (final / "results.json").read_text() == "new"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["drift_study"]
+
+
+@pytest.mark.slow
+def test_simulated_drift_raises_alerts(study: drift_study.DriftStudyOutcome) -> None:
+    scenarios = {s["name"]: s for s in study.results["scenarios"]}
+    for scenario in scenarios.values():
+        assert all(s["alert_level"] in {"ok", "warning", "drift"} for s in scenario["steps"])
+    gradual = scenarios["gradual_drift"]
+    assert gradual["alerts"] and gradual["first_warning_step"] == gradual["alerts"][0]["step"]
+    assert "**Alerts:**" in (study.output_dir / core.REPORT_FILE).read_text()

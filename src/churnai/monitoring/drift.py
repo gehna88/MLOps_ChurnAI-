@@ -3,7 +3,8 @@
 At training time a :class:`ReferenceProfile` captures the distribution of every
 feature and of the predicted probability. At serving time a
 :class:`DriftMonitor` keeps a rolling window of recent requests and compares it
-to the reference. PSI above the alert threshold (0.2 by convention) flags drift.
+to the reference. PSI above the warning threshold (0.1 by convention) is a warning,
+above the alert threshold (0.2) it flags drift.
 """
 
 from __future__ import annotations
@@ -83,6 +84,7 @@ class DriftReport:
     window_size: int
     feature_psi: dict[str, float] = field(default_factory=dict)
     drifted_features: list[str] = field(default_factory=list)
+    warning_features: list[str] = field(default_factory=list)  # above warning, at most alert
     prediction_psi: float | None = None
     prediction_mean_reference: float | None = None
     prediction_mean_live: float | None = None
@@ -94,6 +96,7 @@ class DriftMonitor:
 
     STATUS_INSUFFICIENT = "insufficient_data"
     STATUS_OK = "ok"
+    STATUS_WARNING = "warning"
     STATUS_DRIFT = "drift_detected"
 
     def __init__(
@@ -102,10 +105,13 @@ class DriftMonitor:
         window_size: int,
         min_samples: int,
         alert_threshold: float,
+        warning_threshold: float | None = None,
     ) -> None:
         self.reference = reference
         self.min_samples = min_samples
         self.alert_threshold = alert_threshold
+        # Without a warning threshold there is no warning band: only ok or drift.
+        self.warning_threshold = alert_threshold if warning_threshold is None else warning_threshold
         self._rows: deque[dict[str, Any]] = deque(maxlen=window_size)
         self._predictions: deque[float] = deque(maxlen=window_size)
         self._lock = threading.Lock()
@@ -130,13 +136,24 @@ class DriftMonitor:
             if name in live.columns
         }
         drifted = sorted(n for n, v in feature_psi.items() if v > self.alert_threshold)
+        warned = sorted(
+            n for n, v in feature_psi.items() if self.warning_threshold < v <= self.alert_threshold
+        )
         prediction_psi = self.reference.prediction.psi_against(pd.Series(predictions))
         drift = bool(drifted) or prediction_psi > self.alert_threshold
+        warning = bool(warned) or prediction_psi > self.warning_threshold
+        if drift:
+            status = self.STATUS_DRIFT
+        elif warning:
+            status = self.STATUS_WARNING
+        else:
+            status = self.STATUS_OK
         return DriftReport(
-            status=self.STATUS_DRIFT if drift else self.STATUS_OK,
+            status=status,
             window_size=len(rows),
             feature_psi=feature_psi,
             drifted_features=drifted,
+            warning_features=warned,
             prediction_psi=prediction_psi,
             prediction_mean_reference=round(self.reference.prediction_mean, PSI_DECIMALS),
             prediction_mean_live=round(float(predictions.mean()), PSI_DECIMALS),
