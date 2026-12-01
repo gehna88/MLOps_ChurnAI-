@@ -86,11 +86,13 @@ jobs:
         run: make setup
 
       # The image ships the trained model, so the pipeline runs from a clean clone first.
-      - name: Profile, prepare data and train the champion
+      # ab-fetch copies the champion and challenger bundles for the live A/B test.
+      - name: Profile, prepare data and train the champion and challenger
         run: |
           make profile
           make data
           make train
+          make ab-fetch
 
       # The image also ships the drift study's results and graphs (served at /drift/study).
       - name: Run the sequential data drift study
@@ -128,6 +130,19 @@ jobs:
                  "satisfaction_score": 2, "card_type": "DIAMOND", "point_earned": 464}' \
             | python -c "import json, sys; r = json.load(sys.stdin); assert 0 <= r['churn_probability'] <= 1; print(r)"
           curl -sf http://127.0.0.1:8000/metrics | python -m json.tool | head -n 20
+          # Live A/B: a customer ID routes the request to variant A or B.
+          curl -sf -X POST http://127.0.0.1:8000/predict \
+            -H "Content-Type: application/json" -H "X-Customer-ID: smoke-test-1" \
+            -d '{"credit_score": 619, "geography": "France", "gender": "Female", "age": 42,
+                 "tenure": 2, "balance": 0, "num_of_products": 1, "has_cr_card": 1,
+                 "is_active_member": 1, "estimated_salary": 101348.88,
+                 "satisfaction_score": 2, "card_type": "DIAMOND", "point_earned": 464}' \
+            | python -c "import json, sys; r = json.load(sys.stdin); assert r['model_variant'] in ('A', 'B'), r; print('A/B variant:', r['model_variant'])"
+          curl -sf http://127.0.0.1:8000/ab/results \
+            | python -c "import json, sys; r = json.load(sys.stdin); print('A/B:', r['variants'], r['verdict'])"
+          curl -sf http://127.0.0.1:8000/drift/alerts \
+            | python -c "import json, sys; r = json.load(sys.stdin); print('drift alerts level:', r['level'])"
+          curl -sf -o /dev/null -D - http://127.0.0.1:8000/health | grep -i x-response-time-ms
           curl -sf http://127.0.0.1:8000/drift/study \
             | python -c "import json, sys; r = json.load(sys.stdin); assert r['scenarios'] and r['scenarios'][0]['steps'], r.keys(); print('drift study:', [(s['name'], s['first_drift_step']) for s in r['scenarios']])"
           curl -sf -o /dev/null -w "comparison graph: HTTP %{http_code}, %{size_download} bytes\n" \

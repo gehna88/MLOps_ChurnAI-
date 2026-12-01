@@ -34,6 +34,7 @@ it is, why it fits, what we built and how we demonstrate it.
 - [SHAP in MLflow](#shap-in-mlflow)
 - [Hyperparameter tuning and A/B testing](#hyperparameter-tuning-and-ab-testing)
 - [Data drift study](#data-drift-study)
+- [Drift → retrain → A/B loop](#drift--retrain--ab-loop)
 - [Architecture](#architecture)
 - [Quickstart](#quickstart)
 - [Run with Docker](#run-with-docker)
@@ -57,15 +58,15 @@ Project Focus.
 
 | Area | What we built | Where |
 |---|---|---|
-| **Containerisation** | Two-stage `python:3.11-slim` image (about 390 MB) that ships the trained model bundle and the drift study results. Non-root user, port from `$PORT` (default 8000), `HEALTHCHECK` that passes only when a model is loaded, and the image tag reported by `/health` as `build`. Allow-list `.dockerignore`. | [Run with Docker](#run-with-docker), [`Dockerfile`](Dockerfile) |
+| **Containerisation** | Two-stage `python:3.11-slim` image (about 390 MB) that ships the trained model bundle, both A/B variant bundles (the live A/B test starts on) and the drift study results. Non-root user, port from `$PORT` (default 8000), `HEALTHCHECK` that passes only when a model is loaded, and the image tag reported by `/health` as `build`. Allow-list `.dockerignore`. | [Run with Docker](#run-with-docker), [`Dockerfile`](Dockerfile) |
 | **Continuous integration** | Lint and test jobs on every pull request and push to `main`; the build job runs only if both pass. It trains the champion and runs the drift study from a clean clone, builds the image, runs it, smoke-tests `/health`, `/predict`, `/metrics` and the drift endpoints, and waits for the healthcheck. | [Continuous integration](#continuous-integration), [`ci.yml`](.github/workflows/ci.yml) |
 | **Continuous delivery** | On a push to `main`: the image is pushed to GHCR as `sha-xxxxxxx` and `latest`, deployed to Azure, and CI waits until the live `/health` reports that exact build. | [Deployment](#deployment) |
 | **Deployment** | Azure App Service (Web App for Containers), Basic B1, Central India, health check on `/health`. | [Deployment](#deployment) |
-| **Monitoring** | `/stats`: request and error counts per route, average and p50/p95/p99 latency, live PSI drift, and per-variant numbers during an A/B test. One JSON log line per request, visible in Azure's Log stream. | [Monitoring](#monitoring) |
+| **Monitoring** | `/stats`: request and error counts per route, average and p50/p95/p99 latency, live PSI drift, and per-variant numbers during an A/B test. One JSON log line per request, visible in Azure's Log stream. **Drift alerts:** a warning above PSI 0.1 and a drift alert above 0.2, logged as `event=drift_alert` and listed at `/drift/alerts`. | [Monitoring](#monitoring) |
 | **Runbook and rollback** | `RUNBOOK.md` (health checks, redeploy, rollback, running an older image locally) and a **Rollback** workflow that redeploys any earlier tag. Drill on 2026-11-24: `sha-f93473e` → `sha-a27f762` → `sha-f93473e`, each run 1 m 28 s to 2 m 12 s, with the model rolling back together with the code. | [`RUNBOOK.md`](RUNBOOK.md) |
 | **Project Focus: data drift** | The sequential drift study (slices, PSI and KS per step, retrained vs never-retrained model, graphs at every step), logged to the MLflow experiment `data-drift` and served by `/drift/...` endpoints. | [Data drift study](#data-drift-study) |
-| **Project Focus: A/B testing** | Built in Milestone 1 (offline statistical comparison, simulated online test, live traffic split with `/feedback`); carried into the containerised service. | [Hyperparameter tuning and A/B testing](#hyperparameter-tuning-and-ab-testing) |
-| **Tests** | 168 tests, 45 of them new for the drift study and its API. | [Testing](#testing) |
+| **Project Focus: A/B testing** | Built in Milestone 1 (offline statistical comparison, simulated online test, live traffic split with `/feedback`); now live on Azure with both bundles in the image, `GET /ab/results` and `make ab-promote`. | [Hyperparameter tuning and A/B testing](#hyperparameter-tuning-and-ab-testing) |
+| **Tests** | 201 tests: 45 new for the drift study and its API, 15 for drift alerts, 8 for API latency, 10 for live A/B results, promotion and the loop. | [Testing](#testing) |
 
 ---
 
@@ -109,14 +110,17 @@ whether the retrained model is actually better.
   PSI 0.02 (no false alarms); simulated drift is detected at step 3; retraining keeps ROC-AUC up
   while a never-retrained model falls 0.042 behind.
 
-**Next, by the final presentation:**
+**Completed for the final presentation:**
 
-1. **Drift alerts:** a WARNING log line and a Discord message when the live monitor first crosses
-   PSI 0.2.
-2. **A/B on the live service:** ship both variant bundles in the image and switch the split on in
-   Azure.
-3. **Close the loop:** drift triggers a retrain, the retrained model becomes the challenger, and
-   the A/B test decides whether it replaces the champion.
+1. ✅ **Drift alerts:** a WARNING log line above PSI 0.1 and an ERROR drift alert above 0.2
+   (`event=drift_alert`), listed at `GET /drift/alerts`, with an Azure Monitor rule that emails
+   the team. See [Drift alerts](#drift-alerts).
+2. ✅ **A/B on the live service:** the image ships both variant bundles and starts with the A/B
+   split on; `GET /ab/results` gives the live verdict and `make ab-promote` promotes the
+   challenger only when it wins. See [On the live service](#4-on-the-live-service).
+3. ✅ **The loop:** a drift alert triggers a retrained challenger, an A/B test on the following
+   traffic decides, and the MLflow aliases swap only on a win (`make drift-loop`, and a weekly
+   **Drift loop** workflow). See [Drift → retrain → A/B loop](#drift--retrain--ab-loop).
 
 ---
 
@@ -387,6 +391,45 @@ enough power, recall is significantly higher (two-proportion z-test) and cost is
   costs are illustrative placeholders, and it reuses the test set, so that set is no longer
   completely untouched.
 
+### 4. On the live service
+
+The Docker image ships both bundles (`models/ab/A.joblib` and `B.joblib`, fetched by
+`make ab-fetch` in CI) and starts with `CHURNAI_AB_ENABLED=true`, so the deployed API runs the
+test: requests with `X-Customer-ID` are split 50/50, requests without it stay on the champion.
+
+```bash
+URL=https://churnai-api-g8a9fnb8ajhsbhhx.centralindia-01.azurewebsites.net
+curl -s -X POST $URL/predict -H "Content-Type: application/json" -H "X-Customer-ID: 15634602" \
+  -d '{"credit_score": 619, "geography": "France", "gender": "Female", "age": 42,
+       "tenure": 2, "balance": 0, "num_of_products": 1, "has_cr_card": 1,
+       "is_active_member": 1, "estimated_salary": 101348.88,
+       "satisfaction_score": 2, "card_type": "DIAMOND", "point_earned": 464}'   # model_variant: A or B
+curl -s -X POST $URL/feedback -H "Content-Type: application/json" \
+  -d '{"customer_id": "15634602", "exited": 1}'                                  # the real outcome
+curl -s $URL/ab/results | python -m json.tool                                     # the verdict so far
+```
+
+`GET /ab/results` joins exposures with outcomes and applies the same pre-registered rule:
+`insufficient_data` until both arms have churners and stayers, then `inconclusive_underpowered`,
+`keep_A` or `promote_B`, with both arms' recall, precision, ROC-AUC and cost per customer, the
+z-test and the bootstrap cost interval.
+
+### 5. Promotion: only a winner replaces the champion
+
+```bash
+make ab-promote                                   # decide from the local A/B logs
+make ab-promote AB_ARGS="--url $URL --dry-run"    # read the live verdict, change nothing
+make ab-promote AB_ARGS="--url $URL"              # promote if the live verdict is promote_B
+```
+
+On `promote_B` the MLflow aliases swap (the challenger's version becomes `champion`, the old
+champion becomes `challenger`, so a promotion is undone by promoting again), `models/model.joblib`
+and `models/ab/` are refreshed from the aliases, and `configs/promoted_champion.yaml` names the
+winner. Commit that file: CI retrains on every merge, and training keeps the promoted candidate as
+champion instead of re-picking by CV score (the old champion becomes the challenger). Any other
+verdict changes nothing. Every decision is logged to the MLflow experiment
+`churnai-ab` (run `ab_decision`) and written to `reports/ab_decision.json`.
+
 **Shadow mode** (not implemented) is a safer variant: B scores every request while A's answer is
 returned. Customers never see B, and both models score the same people, so the comparison is
 paired and needs far less data.
@@ -505,6 +548,7 @@ building, so the deployed service serves its results and graphs, and can run a n
 | `GET` | `/drift/study/status` | `idle`, `running`, `succeeded` or `failed` (with the error) |
 | `GET` | `/drift/study/mlflow-runs` | Runs in the `data-drift` experiment of the service's MLflow store |
 | `POST` | `/drift/compare` | PSI, KS and statistics between two sets of customers (`reference`, `current`); without `reference`, against the served model's training data |
+| `GET` | `/drift/alerts` | Live drift alerts: current level (`ok`, `warning`, `drift`) per served variant and the latest alerts, newest first (`?limit=50`) |
 
 ```bash
 URL=https://churnai-api-g8a9fnb8ajhsbhhx.centralindia-01.azurewebsites.net
@@ -513,6 +557,47 @@ curl -s -o step3.png $URL/drift/study/files/gradual_drift/step3_distributions.pn
 curl -s -X POST $URL/drift/study/run -H "Content-Type: application/json" -d '{"n_slices": 10}'
 curl -s $URL/drift/study/status
 ```
+
+---
+
+## Drift → retrain → A/B loop
+
+**Project focus, both parts together.** Drift says *when* to retrain; the A/B test decides
+*whether* the retrained model is better. `make drift-loop` runs the whole cycle through the real
+API routes, with the real alerting, A/B routing and decision rule:
+
+1. **Monitor.** The data is ordered by the `gradual_drift` scenario and cut into 5 slices. The
+   champion is trained on slice S1 ("last year"); the other 8,000 customers arrive as live
+   traffic in batches of 250, served by the champion alone. After each batch the loop reads
+   `GET /drift/alerts`.
+2. **Retrain.** At the first `drift` alert, a challenger is trained on S1 plus every customer
+   seen so far and registered with the `challenger` alias.
+3. **A/B test.** The following customers are split 50/50 by a hash of their ID, and their real
+   outcomes are sent to `POST /feedback`. `GET /ab/results` gives the verdict. The rule is fixed
+   before the test: powered for a 10-point recall gain, recall significantly higher, cost no worse.
+4. **Promote.** The MLflow aliases swap only on `promote_B`.
+
+The loop uses its own registered model (`churnai-drift-loop`) and MLflow experiment
+(`drift-loop`), so it never moves the aliases of the model the API serves. Output:
+`reports/drift_loop/` (`drift_loop.md`, `results.json`, `timeline.png` and the bundle that
+serves next). The **Drift loop** GitHub workflow runs it every Monday (or on demand), reports the
+live service's drift level and A/B verdict, and publishes the report.
+
+![Drift loop timeline](docs/figures/drift_loop_timeline.png)
+
+**Result (full dataset, `lgbm_tuned` configuration):**
+
+| Stage | What happened |
+|---|---|
+| Monitor | Warnings from batch 7 (Age, then CreditScore and EstimatedSalary above PSI 0.1); **drift alert at batch 16**, after 4,000 customers (EstimatedSalary PSI 0.21) |
+| Retrain | Challenger trained on 6,000 customers: CV ROC-AUC 0.850 vs the champion's 0.828 |
+| A/B test | 1,931 customers on A, 2,069 on B; recall 0.707 vs **0.750**, ROC-AUC 0.826 vs 0.870, cost per customer 44.48 vs **37.87** |
+| Decision | Powered (383 churners per arm needed, about 500 reached), but recall +4.3 points has p = 0.12 and the cost interval (−14.31 to +1.58) includes 0: **keep_A**, the champion stays |
+
+The retrained challenger looks better on every number, but not by enough to rule out noise under
+the rule we fixed in advance, so the loop correctly refuses to swap. That is the point of putting
+an A/B test after the retrain: a retrain is not automatically an improvement. The promotion path
+itself (aliases swap, the winner is served next) is covered by the tests.
 
 ---
 
@@ -530,20 +615,23 @@ flowchart LR
         C --> E["models/model.joblib<br/>pipeline, threshold, drift reference, SHAP background"]
     end
     subgraph focus["Project Focus"]
-        D --> AB["A/B testing<br/>make compare, make ab-online"]
+        D --> AB["A/B testing<br/>make compare, make ab-online, make ab-promote"]
         A --> DS["Drift study<br/>make drift-study"]
         DS --> D
+        A --> LOOP["Drift loop: alert, retrain, A/B, promote<br/>make drift-loop"]
+        LOOP --> D
     end
     subgraph delivery["CI/CD (GitHub Actions)"]
-        E --> IMG["Docker image<br/>model bundle and drift study results"]
+        E --> IMG["Docker image<br/>model bundle, A/B bundles, drift study results"]
         DS --> IMG
         IMG --> GHCR["GHCR<br/>sha-xxxxxxx and latest"]
         GHCR --> AZ["Azure Web App"]
     end
     subgraph serving["Serving (FastAPI)"]
         AZ --> P["/predict, /predict/batch, /explain"]
-        AZ --> H["/health, /stats<br/>latency, live PSI drift, A/B per variant"]
-        AZ --> DR["/drift/study, /drift/compare"]
+        AZ --> H["/health, /stats<br/>latency per route, live PSI drift, A/B per variant"]
+        AZ --> DR["/drift/study, /drift/compare, /drift/alerts"]
+        AZ --> ABR["/feedback, /ab/results<br/>live A/B test"]
     end
 ```
 
@@ -618,8 +706,9 @@ Requires [Docker](https://docs.docker.com/get-docker/).
 docker run --rm -p 8000:8000 ghcr.io/gehna88/churnai:latest
 ```
 
-**From a clean clone: build the image yourself.** The image ships the trained model and the
-drift study results, so create them first (Quickstart steps 0–2, then `make drift-study`):
+**From a clean clone: build the image yourself.** The image ships the trained model, the A/B
+bundles and the drift study results, so create them first (Quickstart steps 0–2, then
+`make ab-fetch` and `make drift-study`):
 
 ```bash
 docker build -t churnai .
@@ -649,7 +738,8 @@ docker ps
 - Two stages on `python:3.11-slim`. The builder installs the serving dependencies
   (`requirements/serve.txt`), the drift study's (`requirements/drift.txt`: MLflow, matplotlib,
   scipy) and the `churnai` package into a virtualenv. The runtime stage copies that virtualenv,
-  the config, `models/model.joblib`, the model catalogue, the dataset and the drift study results
+  the config, `models/model.joblib`, the A/B bundles `models/ab/A.joblib` and `B.joblib`
+  (`CHURNAI_AB_ENABLED=true`), the model catalogue, the dataset and the drift study results
   (`reports/drift_study/`), so the API can serve the study and run a new one. Optuna and pytest
   never enter the image.
 - MLflow inside the container writes to `/app/mlflow` (see [RUNBOOK](RUNBOOK.md) section 6 to keep
@@ -774,9 +864,84 @@ Example `/predict` response:
 | What | Where |
 |---|---|
 | **Request count and average latency** | `GET /stats` (same as `/metrics`): `requests_total`, `requests_by_route`, `errors_total`, and `latency.avg_ms` / `p50_ms` / `p95_ms` / `p99_ms` over the last 1,000 requests |
-| **Per-request logs** | One JSON line per request (`request_id`, `route`, `status`, `latency_ms`). On Azure: **App Service → Monitoring → Log stream** |
+| **Latency per route** | `latency_by_route` in `/stats`: count, avg, p50/p95/p99 and max for each route, so a fast `/health` can't hide a slow `/predict` |
+| **Time inside the model** | `model_latency_by_route` in `/stats`: the prediction (and SHAP for `/explain`) alone, without HTTP and validation overhead |
+| **Latency of one response** | `X-Response-Time-ms` header on every response |
+| **Per-request logs** | One JSON line per request (`request_id`, `method`, `route`, `status`, `latency_ms`, `model_ms`, `variant`). Requests slower than 1,000 ms are logged at **WARNING** as `slow_request`. On Azure: **App Service → Monitoring → Log stream** |
+| **Latency log file** | The same record appended to `logs/latency.jsonl` (`monitoring.latency_log`); `make latency-report` turns it into `reports/latency_report.md` with per-route percentiles and the 10 slowest requests |
 | **Is it up, and which build?** | `GET /health`: `model_loaded`, `model_version`, `build` |
-| **Data drift** | The `drift` block of `/stats`: PSI per feature and on predictions over the last 500 requests (flagged above 0.2) |
+| **Data drift** | The `drift` block of `/stats`: PSI per feature and on predictions over the last 500 requests: `warning` above 0.1, `drift_detected` above 0.2 |
+| **Drift alerts** | `GET /drift/alerts`, and one log line per alert with `event=drift_alert`: **WARNING** level for a warning, **ERROR** for drift (see below) |
+
+#### API latency
+
+Every response says how long it took (`X-Response-Time-ms`), `/stats` breaks latency down per
+route and separates the time spent inside the model, and every request is appended to
+`logs/latency.jsonl`. To see it locally:
+
+```bash
+source .venv/bin/activate
+make serve                      # terminal 1: start the API
+```
+
+```bash
+# terminal 2: send 50 predictions, then look at the latency
+for i in $(seq 1 50); do curl -s -o /dev/null -X POST localhost:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"credit_score": 619, "geography": "France", "gender": "Female", "age": 42,
+       "tenure": 2, "balance": 0, "num_of_products": 1, "has_cr_card": 1,
+       "is_active_member": 1, "estimated_salary": 101348.88,
+       "satisfaction_score": 2, "card_type": "DIAMOND", "point_earned": 464}'; done
+
+curl -s localhost:8000/stats | python -m json.tool | grep -A7 latency_by_route   # per route, live
+make latency-report && cat reports/latency_report.md                             # from the log file
+```
+
+`make latency-report` writes `reports/latency_report.md` (and `.json`): requests, errors,
+average, p50/p95/p99 and max latency per route, the model's share, and the 10 slowest requests.
+On our laptop a warm `/predict` takes about 3 ms, 2.4 ms of it inside the model; the first
+request after start-up is slower (30-50 ms) while the model warms up, which is why the report
+shows percentiles and not only the average. Delete `logs/latency.jsonl` to start a fresh report.
+
+On the live service the same numbers are in `/stats` and in Azure's Log stream (one line per
+request with `latency_ms` and `model_ms`, and a WARNING `slow_request` line above 1 second).
+
+#### Drift alerts
+
+The service checks drift every 50 scored customers (once it has at least 100) and raises an
+alert when the level rises:
+
+| Level | When | Log line | Meaning |
+|---|---|---|---|
+| `ok` | every PSI ≤ 0.1 | none (`drift_resolved` when it comes back) | stable |
+| `warning` | some PSI above 0.1, none above 0.2 | `WARNING`, `event=drift_alert`, `alert_level=warning` | a shift is starting: keep watching |
+| `drift` | some feature PSI, or the prediction PSI, above 0.2 | `ERROR`, `event=drift_alert`, `alert_level=drift` | retrain and A/B test a challenger |
+
+While the level stays raised, the alert repeats at most once every 5 minutes
+(`monitoring.alert_cooldown_seconds`), so a drifting service doesn't flood the logs. Every
+alert names the features that shifted, with their PSI:
+
+```bash
+curl -s $URL/drift/alerts | python -m json.tool
+```
+
+```json
+{"level": "drift", "psi_warning_threshold": 0.1, "psi_alert_threshold": 0.2,
+ "variants": {"A": {"level": "drift", "status": "drift_detected", "window_size": 500,
+                    "drifted_features": ["Age"], "warning_features": ["Balance"]}},
+ "alerts": [{"timestamp": "2026-11-29T17:05:12+00:00", "event": "drift_alert", "level": "drift",
+             "variant": "A", "drifted_features": {"Age": 0.31}, "warning_features": {"Balance": 0.12},
+             "message": "Data drift on variant A: Age shifted (retrain and A/B test a challenger)."}]}
+```
+
+**Email on an alert (Azure):** send the container logs to a Log Analytics workspace
+(App Service → Monitoring → Diagnostic settings → `AppServiceConsoleLogs`), then create an
+alert rule (Monitor → Alerts → Create → Custom log search) on
+`AppServiceConsoleLogs | where ResultDescription has "drift_alert"`, with an action group that
+emails the team. Steps are in [`RUNBOOK.md`](RUNBOOK.md#7-drift-alerts).
+
+The drift study marks the same alerts: in `gradual_drift` a warning fires at step 2
+(CreditScore and EstimatedSalary above 0.1) and a drift alert at step 3; `natural` raises none.
 
 A quick live demo: call `/predict` a few times, then `/stats` again, and watch `requests_total`
 rise and `latency.avg_ms` update. Azure's own startup probe (`/robots933456.txt`) is
@@ -790,7 +955,7 @@ answered but not counted, so `/stats` shows only real traffic.
 |---|---|---|
 | `setup` | `pip install -r requirements/dev.txt && pip install -e . --no-deps` | Install pinned dependencies and the package |
 | `lint` | `ruff check src tests scripts` | Static checks |
-| `test` | `pytest` | Full suite (168 tests) |
+| `test` | `pytest` | Full suite (201 tests) |
 | `test-fast` | `pytest -m "not slow"` | Unit tests only (seconds) |
 | `coverage` | `pytest --cov=churnai --cov-report=term-missing` | Suite with coverage report |
 | `check` | lint + test | The gate CI runs |
@@ -804,6 +969,9 @@ answered but not counted, so `/stats` shows only real traffic.
 | `ab-online` | `python -m churnai.pipelines.ab_online` | Simulated online A/B: power check, replay, verdict |
 | `simulate-batches` | `python -m churnai.pipelines.simulate_batches` | Drifted future-year batches in `data/batches/` for the drift study |
 | `drift-study` | `python -m churnai.pipelines.drift_study` | Sequential drift study: graphs per step, MLflow experiment `data-drift` (`DRIFT_ARGS="--slices 10"`) |
+| `drift-loop` | `python -m churnai.pipelines.drift_loop` | Drift alert → retrain → A/B test → promote, on simulated drifting traffic (MLflow experiment `drift-loop`) |
+| `ab-promote` | `python -m churnai.pipelines.ab_promote` | Promote the A/B challenger only if the verdict is `promote_B` (`AB_ARGS="--url $URL --dry-run"`) |
+| `latency-report` | `python -m churnai.pipelines.latency_report` | Per-route API latency (avg, p50/p95/p99, max, model time) from `logs/latency.jsonl` |
 | `pipeline` | data + train | End-to-end retrain |
 | `serve` | `uvicorn churnai.api.app:create_app --factory --port 8000` | Run the API |
 | `mlflow-ui` | `mlflow ui --backend-store-uri sqlite:///mlflow.db --port 5000` | Browse experiments |
@@ -823,6 +991,9 @@ answered but not counted, so `/stats` shows only real traffic.
 | `compare` | `reports/ab_offline.{csv,md}`, MLflow experiment `churnai-ab` |
 | `ab-online` | `reports/ab_online.md`, `logs/ab_*.jsonl`, MLflow experiment `churnai-ab` |
 | `drift-study` | `reports/drift_study/` (`results.json`, `drift_study.md`, graphs per scenario and step), MLflow experiment `data-drift` |
+| `drift-loop` | `reports/drift_loop/` (`drift_loop.md`, `results.json`, `timeline.png`, `champion.joblib`), MLflow experiment `drift-loop`, registered model `churnai-drift-loop` |
+| `ab-promote` | `reports/ab_decision.json`, MLflow run `ab_decision`; on a win, swapped aliases and refreshed `models/` |
+| `latency-report` | `reports/latency_report.md` and `reports/latency_report.json` |
 
 ---
 
@@ -834,6 +1005,7 @@ answered but not counted, so `/stats` shows only real traffic.
 | `POST` | `/predict/batch` | Same for up to 1,000 customers |
 | `POST` | `/explain` | Prediction plus the top 5 features driving it (SHAP, log-odds) |
 | `POST` | `/feedback` | Report a customer's real outcome during an A/B test (404 when no test is running) |
+| `GET` | `/ab/results` | Live A/B verdict: both arms' recall, precision, ROC-AUC, cost, the z-test and the decision (404 when no test is running) |
 | `GET` | `/health` | Liveness and whether a model is loaded |
 | `GET` | `/stats` | Request counts, error counts, latency (avg/p50/p95/p99), drift report; per-variant stats during an A/B test |
 | `GET` | `/metrics` | Same as `/stats` |
@@ -844,7 +1016,8 @@ answered but not counted, so `/stats` shows only real traffic.
 
 Invalid input (out-of-range values, unknown categories, missing or extra fields) is
 rejected with **422** before it reaches the model. Every response carries an
-`X-Request-ID` header, and every request is logged as one JSON line.
+`X-Request-ID` header and an `X-Response-Time-ms` header, and every request is logged as one
+JSON line with its latency.
 
 ### Example: predict
 
@@ -952,11 +1125,12 @@ ChurnAI/
 │   ├── features/              # feature engineering and the shared sklearn Pipeline
 │   ├── models/                # model factory, training/selection, evaluation, bundle, MLflow tracking
 │   ├── explain/               # SHAP explainer
-│   ├── monitoring/            # PSI drift detection, request metrics, drift study and its graphs
-│   ├── api/                   # FastAPI app factory, routes, schemas, inference service, A/B, /drift endpoints
+│   ├── monitoring/            # PSI drift detection, drift alerts, request and latency metrics, drift study and its graphs
+│   ├── api/                   # FastAPI app factory, routes, schemas, inference service, A/B and /ab/results, /drift endpoints
 │   └── pipelines/             # CLI entry points: profile_data, prepare_data, tune, train, compare_models,
-│                              #   fetch_ab_bundles, ab_online, simulate_batches, drift_study, backfill_shap
-├── tests/                     # 168 tests
+│                              #   fetch_ab_bundles, ab_online, ab_promote, simulate_batches, drift_study,
+│                              #   drift_loop, latency_report, backfill_shap
+├── tests/                     # 201 tests
 ├── Dockerfile, .dockerignore  # two-stage serving image
 ├── RUNBOOK.md                 # redeploy and roll back the live service
 ├── Makefile
@@ -986,7 +1160,7 @@ ChurnAI/
 At training time a reference distribution of every feature, and of the predicted
 probability, is stored in the bundle. The API keeps a rolling window of the last 500
 requests and computes the **Population Stability Index** per feature. PSI > 0.2 flags
-drift in `/metrics`. When drift is flagged: retrain (`make pipeline`), compare in MLflow,
+drift in `/metrics`, and PSI > 0.1 a warning; both raise [drift alerts](#drift-alerts). When drift is flagged: retrain (`make pipeline`), compare in MLflow,
 then redeploy. The offline [data drift study](#data-drift-study) shows why: under gradual drift,
 retraining held ROC-AUC while the never-retrained model fell behind once PSI crossed 0.2.
 
@@ -1008,6 +1182,7 @@ Environment variables override config without editing files:
 | `CHURNAI_MLFLOW_ARTIFACT_DIR` | MLflow artifact location |
 | `CHURNAI_AB_ENABLED` | `true` serves the champion and challenger as an A/B test |
 | `CHURNAI_DRIFT_STUDY_DIR` | Where the drift study writes and the API reads its results (default `reports/drift_study`) |
+| `CHURNAI_LATENCY_LOG` | File the API appends one latency record per request to (default `logs/latency.jsonl`); on Azure, `/home/logs/latency.jsonl` survives restarts |
 | `CHURNAI_LOG_LEVEL` | `DEBUG`, `INFO` (default), ... |
 | `CHURNAI_LOG_FORMAT` | `json` (default for the API) or `text` |
 
@@ -1024,7 +1199,7 @@ Environment variables override config without editing files:
 ## Testing
 
 ```bash
-make test        # full suite (168 tests)       or: pytest
+make test        # full suite (201 tests)       or: pytest
 make test-fast   # unit tests only, seconds     or: pytest -m "not slow"
 make coverage    # full suite with coverage     or: pytest --cov=churnai --cov-report=term-missing
 ```
@@ -1045,7 +1220,10 @@ require `make train` to have been run first.
 | Data | Bad rows rejected with reasons; leakage and identifier columns can never reach training; deterministic stratified split |
 | Models | Factory, `scale_pos_weight=auto`, threshold tuning, CV-only selection, leakage guard |
 | Explainability | Top-k ordering; additivity for XGBoost, LightGBM and Logistic Regression |
-| Monitoring | PSI maths; no false alarm on training-like traffic; detects shifted populations; `/stats` |
+| Monitoring | PSI maths; no false alarm on training-like traffic; detects shifted populations; the warning band; `/stats` |
+| API latency | Per-route percentiles, model time only on model routes, the `X-Response-Time-ms` header, one latency-log line per request (not Azure's probe), `slow_request` warnings, and the latency report |
+| A/B loop | `/ab/results` before and after feedback; the decision rule (win, tie, underpowered); the champion is served when A/B bundles are missing; the loop stops at the first drift alert, retrains, A/B tests and writes its report in its own registry; promotion swaps aliases only on `promote_B` (never on a dry run) and training then keeps the promoted champion |
+| Drift alerts | Alerts when the level rises, repeats only after the cooldown, one `drift_resolved` on recovery, WARNING and ERROR log lines; study alerts per step; `/drift/alerts` before and after drifted traffic |
 | A/B testing | Stable hash routing and split share; the variant is recorded with every prediction and joined to `/feedback`; per-variant stats; corrected t-test, Holm, McNemar, bootstrap and power maths; underpowered tests are refused a verdict |
 | Drift study | Slicing uses every row once; the drift ordering is reproducible and really drifts; one step per new slice with its graphs; results, report and MLflow `data-drift` runs; a failed study keeps the previous results; every `/drift` endpoint, including path-traversal protection |
 | API | All endpoints, 422 validation, batch limits, request-ID propagation, behaviour without a model |
@@ -1081,7 +1259,7 @@ run (**Actions → a run → Artifacts**).
 |---|---|---|
 | **1. Model, API and A/B testing** | Data pipeline, MLflow-tracked training and tuning, A/B testing, FastAPI `/predict` and `/explain`, tests, Makefile, README | ✅ |
 | **2. Docker, CI/CD and deployment** | Multi-stage Docker image with healthcheck; CI with lint, test and build jobs; images pushed to GHCR; Azure Web App deployment; `/stats` monitoring; RUNBOOK and rollback workflow; reproducible drift batches | ✅ |
-| **Project Focus: A/B testing and data drift** | Offline and simulated online A/B tests; live PSI monitor; sequential drift study with graphs per step, MLflow `data-drift` experiment and `/drift` API | ✅ built · 🔜 drift alerts, A/B on the live service and the drift → retrain → A/B loop by the final presentation |
+| **Project Focus: A/B testing and data drift** | Offline and simulated online A/B tests; live PSI monitor; sequential drift study with graphs per step, MLflow `data-drift` experiment and `/drift` API | ✅ all built: drift alerts, A/B on the live service with `/ab/results` and `make ab-promote`, and the drift → retrain → A/B loop (`make drift-loop`, weekly workflow) |
 | **3. Final presentation** | Live demo of pipeline, MLflow, CI and API | ⏳ |
 
 ---

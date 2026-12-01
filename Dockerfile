@@ -51,6 +51,7 @@ ENV PATH=/opt/venv/bin:$PATH \
     CHURNAI_HOME=/app \
     CHURNAI_LOG_FORMAT=json \
     CHURNAI_BUILD=${BUILD} \
+    CHURNAI_AB_ENABLED=true \
     CHURNAI_MLFLOW_TRACKING_URI=sqlite:////app/mlflow/mlflow.db \
     CHURNAI_MLFLOW_ARTIFACT_DIR=/app/mlflow/artifacts \
     MPLCONFIGDIR=/tmp/matplotlib \
@@ -61,6 +62,8 @@ COPY --from=builder /opt/venv /opt/venv
 COPY configs/config.yaml configs/config.yaml
 COPY scripts/healthcheck.py scripts/healthcheck.py
 COPY models/model.joblib models/model.joblib
+# Live A/B test: champion (A) and challenger (B) bundles, fetched by `make ab-fetch`.
+COPY models/ab/ models/ab/
 # Drift study: the model catalogue (to retrain the champion's config), the dataset, the
 # pinned requirements MLflow records, and the study CI ran before this build.
 COPY configs/models.yaml configs/models.yaml

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse
@@ -27,6 +28,7 @@ from churnai.api.service import ModelService, Prediction
 from churnai.monitoring.metrics import RequestMetrics
 
 router = APIRouter()
+T = TypeVar("T")
 
 # Azure App Service requests this path while starting a container to check it is up.
 # Answering 200 (instead of 404) keeps it out of the error counts in /stats.
@@ -69,6 +71,18 @@ def route_request(
     return RoutedRequest(experiment.services[variant], customer_id, experiment)
 
 
+MS_PER_SECOND = 1000.0
+
+
+def _timed_model(request: Request, call: Callable[[], T]) -> T:
+    """Run the model and keep its time on the request, for the latency log and /stats."""
+    start = time.perf_counter()
+    try:
+        return call()
+    finally:
+        request.state.model_ms = (time.perf_counter() - start) * MS_PER_SECOND
+
+
 def get_metrics(request: Request) -> RequestMetrics:
     return request.app.state.metrics
 
@@ -87,6 +101,7 @@ def home(request: Request) -> dict[str, Any]:
         "drift_study": "/drift/study",
         "drift_plots": "/drift/study/plots",
         "drift_compare": "POST /drift/compare",
+        "drift_alerts": "/drift/alerts",
     }
 
 
@@ -133,18 +148,21 @@ def model_info(service: ModelService = Depends(get_service)) -> ModelInfoRespons
 @router.post("/predict", response_model=PredictionResponse, tags=["model"])
 def predict(
     customer: CustomerFeatures,  # type: ignore[valid-type]
+    request: Request,
     routed: RoutedRequest = Depends(route_request),
 ) -> PredictionResponse:
-    (prediction,) = routed.service.predict(to_frame([customer]))
+    frame = to_frame([customer])
+    (prediction,) = _timed_model(request, lambda: routed.service.predict(frame))
     routed.record(prediction)
     return PredictionResponse(**asdict(prediction))
 
 
 @router.post("/predict/batch", response_model=BatchPredictionResponse, tags=["model"])
 def predict_batch(
-    payload: BatchPredictionRequest, service: ModelService = Depends(get_service)
+    payload: BatchPredictionRequest, request: Request, service: ModelService = Depends(get_service)
 ) -> BatchPredictionResponse:
-    predictions = service.predict(to_frame(payload.customers))
+    frame = to_frame(payload.customers)
+    predictions = _timed_model(request, lambda: service.predict(frame))
     return BatchPredictionResponse(
         predictions=[PredictionResponse(**asdict(p)) for p in predictions]
     )
@@ -165,9 +183,11 @@ def feedback(payload: FeedbackRequest, request: Request) -> FeedbackResponse:
 @router.post("/explain", response_model=ExplainResponse, tags=["model"])
 def explain(
     customer: CustomerFeatures,  # type: ignore[valid-type]
+    request: Request,
     routed: RoutedRequest = Depends(route_request),
 ) -> ExplainResponse:
-    ((prediction, explanation),) = routed.service.explain(to_frame([customer]))
+    frame = to_frame([customer])
+    ((prediction, explanation),) = _timed_model(request, lambda: routed.service.explain(frame))
     routed.record(prediction)
     return ExplainResponse(
         **asdict(prediction),

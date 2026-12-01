@@ -35,6 +35,14 @@ curl $URL/stats
   on `main` to confirm the newest version is deployed.
 - **`/stats`** shows `requests_total`, `errors_total` and `latency.avg_ms`. A rising
   `errors_total` for `/predict` means requests are failing.
+- **Is it slow?** `latency_by_route["/predict"].p95_ms` in `/stats` is the number to watch
+  (normally a few milliseconds plus network). Compare it with `model_latency_by_route`: if the
+  model time is small but the route is slow, the delay is outside the model (CPU contention,
+  a running drift study, a cold start). Any request over 1 second is logged as
+  `"message": "slow_request"` at WARNING level.
+- **Latency history:** every request is also appended to `/app/logs/latency.jsonl`, which a
+  restart clears. To keep it, add the app settings `CHURNAI_LATENCY_LOG=/home/logs/latency.jsonl`
+  and `WEBSITES_ENABLE_APP_SERVICE_STORAGE=true`, so it lives on the persistent `/home` share.
 - **Logs:** Azure portal → `churnai-api` → **Monitoring → Log stream**. There is one JSON line
   per request, and at start-up `"message": "Model loaded"`, then
   `Uvicorn running on http://0.0.0.0:8000`.
@@ -182,6 +190,7 @@ What we checked on the live service at each step:
 | CI step **Wait until Azure serves the new build** times out | Azure is still running the old container, or the new one crashed on start | Check **Log stream**; if the new image is broken, roll back (section 3) |
 | `/health` returns `"status": "unavailable"` | The model failed to load inside the image | Roll back to the last good tag, then check the CI Build job logs for that commit |
 | `/stats` shows `insufficient_data` under `drift` | Fewer than 100 requests since start-up | Normal; drift needs at least 100 requests |
+| `/drift/alerts` shows `level: drift` | The recent traffic differs from the training data | See section 7: retrain and A/B test a challenger |
 | `POST /drift/study/run` returns **409** | A study is already running | Wait; follow it at `/drift/study/status` |
 | `/drift/study/status` shows `failed` | The error is in the `error` field (e.g. no model) | Fix the cause, run again. The previous results stay in place until a study succeeds |
 
@@ -205,7 +214,67 @@ The image ships the study CI ran before the build, so `/drift/study` works right
 
 ---
 
-## 7. Shutting down to save credit
+## 7. Drift alerts
+
+The service raises a drift alert when the PSI of the traffic it scores rises: a **warning**
+above 0.1 and a **drift** alert above 0.2 (it checks every 50 customers, once it has 100).
+
+* **Check now:** `curl -s $URL/drift/alerts | python -m json.tool`. `level` is the worst level
+  over the served models; `alerts` lists the latest alerts, newest first, with the features
+  that shifted and their PSI. A restart clears this list (the log lines remain).
+* **In the logs:** App Service → Monitoring → **Log stream**, look for `"event": "drift_alert"`
+  (`WARNING` for a warning, `ERROR` for drift) and `"event": "drift_resolved"`.
+* **Email the team (one-time setup):**
+  1. App Service → Monitoring → **Diagnostic settings** → Add: tick `AppServiceConsoleLogs`,
+     send to a Log Analytics workspace.
+  2. Monitor → **Alerts** → Create → Alert rule → scope: that workspace → condition
+     **Custom log search**:
+     `AppServiceConsoleLogs | where ResultDescription has "drift_alert"`, count > 0,
+     every 5 minutes.
+  3. Action group: **Email** the team. Severity 2 (warning).
+* **What to do:**
+
+| Level | Action |
+|---|---|
+| `warning` | No action yet. Watch `/drift/alerts`; note which features are moving. |
+| `drift` | Retrain on recent data (`make pipeline`), register the new model as the **challenger**, and A/B test it against the champion before promoting it (see the README, *Online A/B*). Don't replace the champion without the test. |
+| `drift_resolved` | Nothing; the traffic is back near the training data. |
+
+* **Tuning:** thresholds, check interval and the 5-minute repeat cooldown are under
+  `monitoring:` in `configs/config.yaml` (`psi_warning_threshold`, `alert_check_every`,
+  `alert_cooldown_seconds`).
+
+---
+
+## 8. Live A/B test and promotion
+
+The image starts with the A/B test on (`CHURNAI_AB_ENABLED=true`): requests with an
+`X-Customer-ID` header are split 50/50 between the champion (A) and the challenger (B); requests
+without it stay on A.
+
+* **Follow it:** `curl -s $URL/ab/results | python -m json.tool`. The verdict is
+  `insufficient_data` until both arms have reported outcomes (`POST /feedback`), then
+  `inconclusive_underpowered`, `keep_A` or `promote_B`.
+* **Keep its logs across restarts:** the exposure and outcome logs live in `/app/logs`, which a
+  restart clears. Add the app settings
+  `CHURNAI_AB_PREDICTIONS_LOG=/home/logs/ab_predictions.jsonl`,
+  `CHURNAI_AB_FEEDBACK_LOG=/home/logs/ab_feedback.jsonl` and
+  `WEBSITES_ENABLE_APP_SERVICE_STORAGE=true`.
+* **Change the split:** app setting `CHURNAI_AB_SPLIT_PCT` (share sent to B, e.g. `20`).
+* **Switch it off:** app setting `CHURNAI_AB_ENABLED=false`; the API then serves the champion alone.
+* **Promote:** only when the verdict is `promote_B`. Locally, from the repo:
+  `make ab-promote AB_ARGS="--url $URL --dry-run"` to check, then without `--dry-run` to swap the
+  MLflow aliases, refresh `models/` and write `configs/promoted_champion.yaml`. Commit that file
+  in a pull request: CI retrains on every merge, and training keeps the promoted candidate as
+  champion (the old one becomes the challenger). To undo, delete the file (CV picks again) or
+  roll back the image (section 3).
+* **The full loop** (drift alert → retrain → A/B → promote) runs weekly in the **Drift loop**
+  workflow (Actions → Drift loop → Run workflow for an on-demand run). Its report is in the run's
+  summary and the `drift-loop-report` artifact.
+
+---
+
+## 9. Shutting down to save credit
 
 The Basic B1 plan costs about 13 USD/month from the Azure for Students credit.
 - **Pause:** Azure portal → `churnai-api` → **Stop**. Billing for the plan continues; the app stops serving.

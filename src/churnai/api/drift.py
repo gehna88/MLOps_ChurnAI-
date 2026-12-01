@@ -19,6 +19,10 @@ Ad hoc comparison:
 
 * ``POST /drift/compare``  PSI (and KS, with explicit reference rows) between two sets of customers
 
+Live drift alerts (on the traffic the served model has scored):
+
+* ``GET  /drift/alerts``   current level (ok / warning / drift) per variant and the latest alerts
+
 The study pipeline needs matplotlib and MLflow, so it is imported only when a study runs.
 """
 
@@ -39,6 +43,7 @@ from churnai.api.schemas import CustomerFeatures, to_frame
 from churnai.config import Settings
 from churnai.data.schema import FEATURE_COLUMNS, NUMERIC_COLUMNS
 from churnai.logging_utils import get_logger
+from churnai.monitoring.alerts import worst_level
 from churnai.monitoring.drift import FeatureReference
 from churnai.monitoring.drift_study import (
     COMPARISON_PLOT,
@@ -57,6 +62,8 @@ FILES_ROUTE = "/drift/study/files"
 MIN_COMPARE_ROWS = 20
 MAX_COMPARE_ROWS = 10_000
 DEFAULT_RUN_LIMIT = 50
+DEFAULT_ALERT_LIMIT = 50
+MAX_ALERT_LIMIT = 500
 MAX_RUN_LIMIT = 500
 MS_PER_SECOND = 1000
 
@@ -345,6 +352,55 @@ def compare(payload: DriftCompareRequest, request: Request) -> dict[str, Any]:
         "drift_detected": bool(drifted),
         "drifted_features": drifted,
         "features": features,
+    }
+
+
+# -------------------------------------------------------------------- alerts ---
+def _live_services(request: Request) -> list[Any]:
+    """The champion, plus the challenger while an A/B test runs (each one once)."""
+    services = [request.app.state.service]
+    if request.app.state.ab:
+        services += list(request.app.state.ab.services.values())
+    unique = {id(s): s for s in services if s is not None}
+    if not unique:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Model is not loaded")
+    return list(unique.values())
+
+
+@router.get("/alerts")
+def drift_alerts(
+    request: Request, limit: int = Query(DEFAULT_ALERT_LIMIT, ge=1, le=MAX_ALERT_LIMIT)
+) -> dict[str, Any]:
+    """Check drift now and list the latest alerts, newest first.
+
+    ``level`` is the worst level over the served variants: ``ok``, ``warning`` (PSI above
+    the warning threshold) or ``drift`` (above the alert threshold: time to retrain).
+    """
+    monitoring = request.app.state.settings.monitoring
+    current: dict[str, Any] = {}
+    alerts: list[dict[str, Any]] = []
+    for service in _live_services(request):
+        report = service.check_drift()
+        current[service.variant] = {
+            "model_version": service.version,
+            "level": service.alerts.level,
+            "status": report.status,
+            "window_size": report.window_size,
+            "min_samples": monitoring.drift_min_samples,
+            "drifted_features": report.drifted_features,
+            "warning_features": report.warning_features,
+            "prediction_psi": report.prediction_psi,
+            "feature_psi": report.feature_psi,
+        }
+        alerts += service.alerts.history()
+    alerts.sort(key=lambda a: a["timestamp"], reverse=True)
+    return {
+        "level": worst_level([v["level"] for v in current.values()]),
+        "psi_warning_threshold": monitoring.psi_warning_threshold,
+        "psi_alert_threshold": monitoring.psi_alert_threshold,
+        "cooldown_seconds": monitoring.alert_cooldown_seconds,
+        "variants": current,
+        "alerts": alerts[:limit],
     }
 
 

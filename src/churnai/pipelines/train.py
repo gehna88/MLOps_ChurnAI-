@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
+import yaml
 
 from churnai.config import Settings
 from churnai.data import io
@@ -70,6 +71,14 @@ def _log_candidate(tracker: ExperimentTracker, result: CandidateResult, example:
     tracker.log_metrics(result.test_metrics, prefix="test_")
     tracker.log_dict(result.test_confusion, "confusion_matrix.json")
     tracker.log_model(result.pipeline, example)
+
+
+def read_promoted_champion(settings: Settings) -> str | None:
+    """The candidate an A/B test promoted (``make ab-promote``), if any."""
+    path = settings.resolve(settings.training.promoted_champion_file)
+    if not path.is_file():
+        return None
+    return (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("champion")
 
 
 def build_bundle(
@@ -134,7 +143,11 @@ def run(settings: Settings, tracker: ExperimentTracker | None = None) -> Trainin
                     spec.name, result.cv_metrics["roc_auc"], result.test_metrics["roc_auc"],
                     result.threshold)
 
-    champion = select_champion(results, settings.training.primary_metric)
+    promoted = read_promoted_champion(settings)
+    champion = select_champion(results, settings.training.primary_metric, promoted)
+    if promoted and champion.name == promoted:
+        logger.info("Champion %s kept from an A/B promotion (%s)", promoted,
+                    settings.training.promoted_champion_file)
     guard_against_leakage(champion, settings.training.leakage_auc_threshold)
 
     run_id = run_ids[champion.name]

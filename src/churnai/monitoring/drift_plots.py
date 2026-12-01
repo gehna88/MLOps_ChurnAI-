@@ -184,7 +184,8 @@ def plot_step_psi(
 
 # ---------------------------------------------------------- per scenario ---
 def plot_psi_over_time(
-    steps: list[dict], focus: list[str], warning: float, alert: float, scenario: str, path: Path
+    steps: list[dict], focus: list[str], warning: float, alert: float, scenario: str, path: Path,
+    alerts: list[dict] | None = None,
 ) -> Path:
     slices = [s["new_slice"] for s in steps]
     others = [f for f in steps[0]["psi_vs_initial"] if f not in focus]
@@ -203,6 +204,10 @@ def plot_psi_over_time(
             ax.annotate(f, (slices[-1], y), xytext=(10, 0), textcoords="offset points",
                         color=TEXT, fontsize=9, va="center")
         _threshold_lines(ax, warning, alert)
+        for a in alerts or []:  # where the live alerter would have fired
+            ax.axvline(a["new_slice"], color=TEXT_SECONDARY, linewidth=1, alpha=0.5, zorder=0)
+            ax.text(a["new_slice"], 0.98, f" {a['level']} alert", transform=ax.get_xaxis_transform(),
+                    color=TEXT, fontsize=8, va="top", ha="left")
         _slice_axis(ax, slices)
         ax.set_ylabel("PSI vs initial data (S1)")
         ax.set_ylim(bottom=0)
@@ -322,3 +327,50 @@ def plot_scenario_comparison(
         psi_ax.legend(loc="upper left")
         return _save(fig, path, "Scenarios compared",
                      "The natural order is the control: it should stay stable")
+
+
+# ------------------------------------------------------------- drift loop ---
+def plot_drift_loop(results: dict, path: Path) -> Path:
+    """Left: champion drift per batch, the alert and the A/B phase. Right: the A/B arms."""
+    batches = results["batches"]
+    x = [b["batch"] for b in batches]
+    psi = [b["max_psi"] if b["max_psi"] is not None else np.nan for b in batches]
+    ab = results.get("ab") or {}
+    with _figure(1, 2, size=(12, 4.6), gridspec_kw={"width_ratios": [2.2, 1]}) as (fig, axes):
+        ax, arms_ax = axes
+        ab_batches = [b["batch"] for b in batches if b["phase"] == "ab_test"]
+        if ab_batches:
+            ax.axvspan(ab_batches[0] - 0.5, ab_batches[-1] + 0.5, color=CONTEXT_LINE, alpha=0.25, zorder=0)
+            ax.text(ab_batches[0] - 0.4, 0.98, " A/B test", transform=ax.get_xaxis_transform(),
+                    color=TEXT, fontsize=8, va="top")
+        ax.plot(x, psi, color=SERIES[0], linewidth=LINE_WIDTH, marker="o", markersize=MARKER_SIZE - 2,
+                markeredgecolor=SURFACE, markeredgewidth=1.5, label="Champion: max feature PSI")
+        if results.get("alert_batch"):
+            ax.axvline(results["alert_batch"], color=SERIES[1], linewidth=1.5, zorder=2)
+            ax.text(results["alert_batch"], 0.9, " drift alert:\n retrain",
+                    transform=ax.get_xaxis_transform(), color=TEXT, fontsize=8, va="top")
+        _threshold_lines(ax, results["psi_warning_threshold"], results["psi_alert_threshold"])
+        ax.set_ylim(bottom=0)
+        ax.set_xlabel("Batch of live traffic")
+        ax.set_ylabel("PSI vs the champion's training data")
+        ax.legend(loc="upper left")
+
+        if "a" in ab:
+            labels = ["Recall", "Cost per\ncustomer / 100"]
+            a = [ab["a"]["recall"], ab["a"]["cost_per_customer"] / 100]
+            b = [ab["b"]["recall"], ab["b"]["cost_per_customer"] / 100]
+            pos = np.arange(len(labels))
+            arms_ax.bar(pos - 0.2, a, width=0.4, color=SERIES[0], label="A champion")
+            arms_ax.bar(pos + 0.2, b, width=0.4, color=SERIES[2], label="B challenger")
+            arms_ax.set_xticks(pos)
+            arms_ax.set_xticklabels(labels)
+            arms_ax.grid(axis="x", visible=False)
+            arms_ax.legend(loc="upper right")
+            arms_ax.set_title(f"A/B verdict: {ab['verdict']}", loc="left")
+        else:
+            arms_ax.axis("off")
+            arms_ax.text(0.5, 0.5, "No drift alert:\nno A/B test", ha="center", va="center", color=TEXT)
+        outcome = "promoted" if results.get("promoted") else "kept the champion"
+        return _save(fig, path, f"Drift -> retrain -> A/B loop ({results['scenario']})",
+                     "Champion monitored batch by batch; a drift alert triggers a challenger; "
+                     f"outcome: {outcome}")

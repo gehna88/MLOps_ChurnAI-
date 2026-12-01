@@ -8,19 +8,21 @@ Run locally:  ``uvicorn churnai.api.app:create_app --factory --port 8000``
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from starlette.routing import Match
 
 from churnai import __version__
-from churnai.api import drift
-from churnai.api.ab import VARIANT_A, VARIANT_B, ABExperiment
+from churnai.api import ab_results, drift
+from churnai.api.ab import VARIANT_A, VARIANT_B, ABExperiment, JsonlLog
 from churnai.api.routes import AZURE_WARMUP_PATH, router
 from churnai.api.service import ModelService
 from churnai.config import Settings, get_settings
@@ -32,6 +34,7 @@ from churnai.monitoring.metrics import RequestMetrics
 logger = get_logger("churnai.api")
 
 REQUEST_ID_HEADER = "X-Request-ID"
+RESPONSE_TIME_HEADER = "X-Response-Time-ms"
 # Set by the Docker build to the image tag (e.g. sha-1a2b3c4), so /health shows exactly
 # which image is live; useful after a deploy or a rollback.
 ENV_BUILD = "CHURNAI_BUILD"
@@ -47,6 +50,31 @@ def _route_template(request: Request) -> str:
         if match is Match.FULL:
             return getattr(route, "path", UNMATCHED_ROUTE)
     return UNMATCHED_ROUTE
+
+
+def _log_latency(
+    app: FastAPI, request_id: str, method: str, route: str, status_code: int,
+    latency_ms: float, model_ms: float | None, variant: str | None,
+) -> None:
+    """One JSON log line per request (and one line in the latency log file); WARNING if slow."""
+    fields = {
+        "request_id": request_id,
+        "method": method,
+        "route": route,
+        "status": status_code,
+        "latency_ms": round(latency_ms, 2),
+        "model_ms": round(model_ms, 2) if model_ms is not None else None,
+        "variant": variant,
+    }
+    slow = latency_ms > app.state.settings.monitoring.slow_request_ms
+    logger.log(logging.WARNING if slow else logging.INFO, "slow_request" if slow else "request",
+               extra={"fields": fields})
+    if app.state.latency_log is not None and route != AZURE_WARMUP_PATH:
+        try:
+            app.state.latency_log.append(
+                {"timestamp": datetime.now(UTC).isoformat(timespec="milliseconds"), **fields})
+        except OSError:  # a full or read-only disk must never fail the request
+            logger.exception("Could not write the latency log")
 
 
 def _load_service(
@@ -86,6 +114,10 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ab_enabled = settings.ab_test.enabled
         path = settings.ab_bundle_path(VARIANT_A) if ab_enabled else settings.model_path
+        if ab_enabled and bundle is None and not path.is_file():
+            # No A/B bundles (e.g. `make ab-fetch` not run): serve the champion alone.
+            logger.warning("A/B enabled but %s is missing; serving %s", path, settings.model_path)
+            path = settings.model_path
         app.state.service = _load_service(settings, bundle, path)
         if ab_enabled:
             app.state.ab = _load_experiment(settings, app.state.service, challenger)
@@ -102,10 +134,13 @@ def create_app(
     app.state.service = None
     app.state.ab = None
     app.state.metrics = RequestMetrics(settings.monitoring.latency_window_size)
+    latency_log = settings.monitoring.latency_log
+    app.state.latency_log = JsonlLog(settings.resolve(latency_log)) if latency_log else None
     app.state.started_at = time.monotonic()
     app.state.drift_job = drift.make_job(settings)
     app.include_router(router)
     app.include_router(drift.router)
+    app.include_router(ab_results.router)
 
     @app.middleware("http")
     async def observe_requests(
@@ -120,23 +155,17 @@ def create_app(
         finally:
             latency_ms = (time.perf_counter() - start) * MS_PER_SECOND
             route = _route_template(request)
+            model_ms = getattr(request.state, "model_ms", None)
+            variant = getattr(request.state, "variant", None)
             # The platform's own startup probe is not user traffic, so it is not counted.
             if route != AZURE_WARMUP_PATH:
-                app.state.metrics.record(route, status_code, latency_ms)
-            variant = getattr(request.state, "variant", None)
+                app.state.metrics.record(route, status_code, latency_ms, model_ms)
             if app.state.ab and variant:
-                app.state.ab.metrics[variant].record(route, status_code, latency_ms)
-            logger.info(
-                "request",
-                extra={"fields": {
-                    "request_id": request_id,
-                    "method": request.method,
-                    "route": route,
-                    "status": status_code,
-                    "latency_ms": round(latency_ms, 2),
-                }},
-            )
+                app.state.ab.metrics[variant].record(route, status_code, latency_ms, model_ms)
+            _log_latency(app, request_id, request.method, route, status_code, latency_ms,
+                         model_ms, variant)
         response.headers[REQUEST_ID_HEADER] = request_id
+        response.headers[RESPONSE_TIME_HEADER] = f"{latency_ms:.2f}"
         return response
 
     return app

@@ -201,6 +201,21 @@ class MlflowTracker:
             shutil.copyfile(local, destination)
         return destination
 
+    def promote(self, challenger_alias: str) -> dict[str, str]:
+        """Swap the aliases: the challenger's version becomes the champion and vice versa.
+
+        Nothing is deleted, so a promotion is undone by promoting again.
+        """
+        client = self._mlflow.MlflowClient()
+        with preserve_logging():
+            old = client.get_model_version_by_alias(self.registered_model, self.champion_alias).version
+            new = client.get_model_version_by_alias(self.registered_model, challenger_alias).version
+            client.set_registered_model_alias(self.registered_model, self.champion_alias, new)
+            client.set_registered_model_alias(self.registered_model, challenger_alias, old)
+        logger.info("Promoted %s v%s to '%s' (v%s is now '%s')",
+                    self.registered_model, new, self.champion_alias, old, challenger_alias)
+        return {"champion_version": str(new), "previous_champion_version": str(old)}
+
     def register(self, run_id: str, alias: str | None = None) -> str | None:
         alias = alias or self.champion_alias
         uri = f"runs:/{run_id}/{self.MODEL_ARTIFACT_PATH}"

@@ -47,6 +47,8 @@ ALIGNMENT_COLUMNS = ["CreditScore", "Age", TARGET]
 VERDICT_UNDERPOWERED = "inconclusive_underpowered"
 VERDICT_PROMOTE = "promote_B"
 VERDICT_KEEP = "keep_A"
+VERDICT_NO_DATA = "insufficient_data"
+BOTH_CLASSES = 2  # churners and stayers
 METRIC_DECIMALS = 4
 
 
@@ -187,6 +189,52 @@ def analyze(outcomes: pd.DataFrame, plan: PowerPlan, settings: Settings) -> dict
         ),
         "verdict": verdict,
     }
+
+
+def has_outcomes(outcomes: pd.DataFrame) -> bool:
+    """Both arms have churners and stayers, so recall and ROC-AUC exist for each."""
+    if outcomes.empty or "model_variant" not in outcomes:
+        return False
+    for variant in (VARIANT_A, VARIANT_B):
+        exited = outcomes.loc[outcomes["model_variant"] == variant, "exited"]
+        if exited.nunique() < BOTH_CLASSES:
+            return False
+    return True
+
+
+def evaluate(outcomes: pd.DataFrame, baseline_recall: float, settings: Settings) -> dict[str, Any]:
+    """Power plan + analysis of logged outcomes, as plain JSON (for the API and the loop)."""
+    if not has_outcomes(outcomes):
+        return {"verdict": VERDICT_NO_DATA, "customers": len(outcomes),
+                "reason": "each variant needs customers with reported outcomes, churners and stayers"}
+    plan = plan_power(settings, baseline_recall, float(outcomes["exited"].mean()))
+    result = analyze(outcomes, plan, settings)
+    a, b, cost = result["a"], result["b"], result["cost_diff"]
+    return {
+        "verdict": result["verdict"],
+        "customers": len(outcomes),
+        "plan": asdict(plan),
+        "powered": result["powered"],
+        "detectable_recall_diff": result["detectable_diff"],
+        "a": asdict(a),
+        "b": asdict(b),
+        "recall_diff": round(b.recall - a.recall, METRIC_DECIMALS),
+        "recall_z": round(result["recall_z"], METRIC_DECIMALS),
+        "recall_p_value": round(result["recall_p_value"], METRIC_DECIMALS),
+        "cost_diff": {"mean": round(cost.mean_diff, 2), "ci_low": round(cost.ci_low, 2),
+                      "ci_high": round(cost.ci_high, 2)},
+        "rule": (f"promote B only if the test is powered for a {plan.min_detectable_diff:.0%} recall "
+                 f"change, B's recall is significantly higher (p < {settings.ab_test.alpha}), "
+                 "and B's cost per customer is no higher"),
+    }
+
+
+def read_outcomes(settings: Settings) -> pd.DataFrame:
+    """load_outcomes, or an empty frame while either log is missing or empty."""
+    paths = [settings.resolve(p) for p in (settings.ab_test.predictions_log, settings.ab_test.feedback_log)]
+    if not all(p.is_file() and p.stat().st_size for p in paths):
+        return pd.DataFrame()
+    return load_outcomes(settings)
 
 
 def _write_report(result: dict[str, Any], plan: PowerPlan, settings: Settings):

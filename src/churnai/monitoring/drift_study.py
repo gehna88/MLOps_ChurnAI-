@@ -39,6 +39,7 @@ from churnai.models.bundle import ModelBundle
 from churnai.models.evaluation import compute_metrics, tune_threshold
 from churnai.models.factory import BuildContext, ModelSpec, build_estimator, load_model_specs
 from churnai.models.training import ModelTrainer, predict_positive
+from churnai.monitoring.alerts import LEVEL_DRIFT, LEVEL_OK, LEVEL_WARNING, SEVERITY
 from churnai.monitoring.drift import PREDICTION_KEY, PSI_DECIMALS, FeatureReference
 
 ROW_ORDER_COLUMN = "RowNumber"
@@ -105,6 +106,28 @@ def psi_level(value: float, warning: float, alert: float) -> str:
     if value > alert:
         return LEVEL_SIGNIFICANT
     return LEVEL_MODERATE if value > warning else LEVEL_STABLE
+
+
+def alert_level(psi: dict[str, float], warning: float, alert: float) -> str:
+    """The level the live alerter would give this PSI: ok, warning or drift."""
+    worst = max(psi.values(), default=0.0)
+    if worst > alert:
+        return LEVEL_DRIFT
+    return LEVEL_WARNING if worst > warning else LEVEL_OK
+
+
+def step_alerts(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Alerts raised over the steps: one each time the level rises, as the live alerter does."""
+    alerts, previous = [], LEVEL_OK
+    for s in steps:
+        level = s["alert_level"]
+        if SEVERITY[level] > SEVERITY[previous]:
+            features = s["drifted_features"] if level == LEVEL_DRIFT else [
+                f for f, lvl in s["psi_levels"].items() if lvl != LEVEL_STABLE]
+            alerts.append({"step": s["step"], "new_slice": s["new_slice"], "level": level,
+                           "features": sorted(features)})
+        previous = level
+    return alerts
 
 
 def feature_psi(
@@ -205,6 +228,7 @@ class StepResult:
     stale_metrics: dict[str, float]
     plots: list[str] = field(default_factory=list)
     mlflow_run_id: str | None = None
+    alert_level: str = LEVEL_OK  # ok / warning / drift, from psi_vs_initial
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -264,6 +288,7 @@ def iterate_steps(
             ks_vs_initial=ks_tests(initial, new, numeric),
             ks_vs_training=ks_tests(training, new, numeric),
             drifted_features=sorted(f for f, v in psi_initial.items() if v > alert),
+            alert_level=alert_level(psi_initial, warning, alert),
             prediction_psi=prediction_ref.psi_against(pd.Series(proba)),
             mean_predicted=round(float(proba.mean()), PSI_DECIMALS),
             actual_churn_rate=round(float(y_new.mean()), PSI_DECIMALS),
