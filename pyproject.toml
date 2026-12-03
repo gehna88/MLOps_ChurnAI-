@@ -30,6 +30,10 @@ churnai-ab-promote = "churnai.pipelines.ab_promote:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# The web dashboard served at /ui/ ships inside the package, so the Docker image has it.
+[tool.setuptools.package-data]
+"churnai.api" = ["static/*"]
+
 # ---------------------------------------------------------------- tooling ---
 
 [tool.ruff]

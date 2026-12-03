@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChurnAI Dashboard</title>
+  <!-- No favicon file: an empty icon stops the browser asking for /favicon.ico (a 404). -->
+  <link rel="icon" href="data:,">
+  <!-- ?v=N: bump it when the CSS or JS changes, so browsers do not run an old cached copy. -->
+  <link rel="stylesheet" href="styles.css?v=4">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">C</span>
+      <div>
+        <h1>ChurnAI</h1>
+        <p class="sub">Bank customer churn prediction</p>
+      </div>
+    </div>
+    <div class="status" id="status" aria-live="polite">
+      <span class="dot" id="status-dot"></span>
+      <span id="status-text">Checking service…</span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" role="tab" data-tab="predict" aria-selected="true">Predict</button>
+    <button class="tab" role="tab" data-tab="study" aria-selected="false">Drift study</button>
+    <button class="tab" role="tab" data-tab="drift" aria-selected="false">Live drift</button>
+    <button class="tab" role="tab" data-tab="ab" aria-selected="false">A/B testing</button>
+    <button class="tab" role="tab" data-tab="monitor" aria-selected="false">Monitoring</button>
+    <button class="tab" role="tab" data-tab="endpoints" aria-selected="false">All endpoints</button>
+  </nav>
+
+  <main>
+    <!-- ============================ PREDICT ============================ -->
+    <section class="panel active" id="panel-predict" role="tabpanel">
+      <div class="grid-2">
+        <form class="card" id="customer-form" novalidate>
+          <div class="card-head">
+            <h2>Customer details</h2>
+            <div class="presets">
+              <button type="button" class="chip" data-preset="low">Low-risk example</button>
+              <button type="button" class="chip" data-preset="high">High-risk example</button>
+            </div>
+          </div>
+
+          <div class="fields">
+            <label>Credit score
+              <input type="number" name="credit_score" min="300" max="900" step="1" required>
+            </label>
+            <label>Country
+              <select name="geography">
+                <option>France</option><option>Germany</option><option>Spain</option>
+              </select>
+            </label>
+            <label>Gender
+              <select name="gender"><option>Female</option><option>Male</option></select>
+            </label>
+            <label>Age
+              <input type="number" name="age" min="18" max="100" step="1" required>
+            </label>
+            <label>Tenure (years)
+              <input type="number" name="tenure" min="0" max="60" step="1" required>
+            </label>
+            <label>Balance
+              <input type="number" name="balance" min="0" step="0.01" required>
+            </label>
+            <label>Number of products
+              <select name="num_of_products"><option>1</option><option>2</option><option>3</option><option>4</option></select>
+            </label>
+            <label>Has credit card
+              <select name="has_cr_card"><option value="1">Yes</option><option value="0">No</option></select>
+            </label>
+            <label>Active member
+              <select name="is_active_member"><option value="1">Yes</option><option value="0">No</option></select>
+            </label>
+            <label>Estimated salary
+              <input type="number" name="estimated_salary" min="0" step="0.01" required>
+            </label>
+            <label>Satisfaction (1–5)
+              <input type="number" name="satisfaction_score" min="1" max="5" step="1" required>
+            </label>
+            <label>Card type
+              <select name="card_type"><option>SILVER</option><option>GOLD</option><option>PLATINUM</option><option>DIAMOND</option></select>
+            </label>
+            <label>Points earned
+              <input type="number" name="point_earned" min="0" max="10000" step="1" required>
+            </label>
+            <label>Customer ID <span class="hint">(optional, for A/B)</span>
+              <input type="text" name="customer_id" maxlength="64" placeholder="e.g. 15634602">
+            </label>
+          </div>
+
+          <p class="form-error" id="form-error" role="alert"></p>
+          <div class="actions">
+            <button type="submit" class="primary" id="predict-btn">Predict and explain</button>
+          </div>
+        </form>
+
+        <div class="card result" id="result">
+          <h2>Prediction</h2>
+          <div class="empty" id="result-empty">Fill in the customer and press <b>Predict and explain</b>.</div>
+
+          <div id="result-body" hidden>
+            <div class="verdict" id="verdict"></div>
+            <div class="prob">
+              <div class="prob-num" id="prob-num">0%</div>
+              <div class="prob-label">chance of leaving</div>
+            </div>
+            <div class="meter" aria-hidden="true">
+              <div class="meter-fill" id="meter-fill"></div>
+              <div class="meter-mark" id="meter-mark"></div>
+            </div>
+            <p class="meter-legend">The mark is the decision threshold (<span id="threshold"></span>).</p>
+
+            <dl class="facts">
+              <div><dt>Model version</dt><dd id="model-version"></dd></div>
+              <div><dt>Answered by</dt><dd id="variant"></dd></div>
+            </dl>
+
+            <h3>Why? Top 5 reasons (SHAP)</h3>
+            <ul class="shap" id="shap-list"></ul>
+            <p class="note">Orange pushes the risk up, blue pulls it down.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================ MONITORING ============================ -->
+    <section class="panel" id="panel-monitor" role="tabpanel" hidden>
+      <div class="row-head">
+        <h2>Service health and traffic</h2>
+        <button class="ghost" id="monitor-refresh">Refresh</button>
+      </div>
+      <div class="stats-grid">
+        <div class="card stat"><p class="stat-label">Status</p><p class="stat-value" id="m-status">–</p><p class="stat-sub" id="m-build"></p></div>
+        <div class="card stat"><p class="stat-label">Requests</p><p class="stat-value" id="m-requests">–</p><p class="stat-sub" id="m-errors"></p></div>
+        <div class="card stat"><p class="stat-label">Median latency</p><p class="stat-value" id="m-p50">–</p><p class="stat-sub" id="m-p95"></p></div>
+        <div class="card stat"><p class="stat-label">Uptime</p><p class="stat-value" id="m-uptime">–</p><p class="stat-sub" id="m-model"></p></div>
+      </div>
+      <div class="card">
+        <h3>Requests by route</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Route</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">p50 ms</th><th class="num">p95 ms</th><th class="num">p99 ms</th></tr></thead>
+            <tbody id="route-table"><tr><td colspan="6" class="muted">No data yet.</td></tr></tbody>
+          </table>
+        </div>
+        <p class="note">From <code>/stats</code>. p50 = half the requests were faster; p95 = 95% were faster.</p>
+      </div>
+    </section>
+
+    <!-- ============================ A/B TESTING ============================ -->
+    <section class="panel" id="panel-ab" role="tabpanel" hidden>
+      <div class="row-head">
+        <h2>A/B testing: champion vs challenger</h2>
+        <button class="ghost" id="ab-refresh">Refresh</button>
+      </div>
+      <p class="lead">Each customer ID is turned into a number from 0 to 99. Half the customers go to model A, half to model B, and a customer always stays with the same model.</p>
+
+      <div class="card" id="ab-off" hidden>
+        <p>No A/B test is running on this service. It runs on the Azure deployment (or locally with <code>CHURNAI_AB_ENABLED=true</code> after <code>make ab-fetch</code>).</p>
+      </div>
+
+      <div id="ab-on" hidden>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Try the split</h3>
+            <p class="muted">Send sample customers with different IDs and watch them split between A and B.</p>
+            <div class="actions left">
+              <button class="primary" id="ab-simulate">Send 20 sample customers</button>
+            </div>
+            <div class="split" id="ab-split"></div>
+          </div>
+          <div class="card">
+            <h3>Report a real outcome</h3>
+            <p class="muted">When we learn whether a customer left, it goes to <code>/feedback</code>.</p>
+            <form id="feedback-form" class="inline-form">
+              <label>Customer ID <input type="text" name="customer_id" maxlength="64" required></label>
+              <label>Outcome
+                <select name="exited"><option value="1">Left the bank</option><option value="0">Stayed</option></select>
+              </label>
+              <button type="submit" class="ghost">Send</button>
+            </form>
+            <p class="note" id="feedback-msg" role="status"></p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Verdict so far</h3>
+          <div class="ab-verdict" id="ab-verdict">–</div>
+          <div class="arms" id="ab-arms"></div>
+          <p class="note">The decision rule was fixed in advance: promote B only if the test has enough data, B's recall is significantly higher and its cost is no worse.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================ DATA DRIFT ============================ -->
+    <section class="panel" id="panel-drift" role="tabpanel" hidden>
+      <div class="row-head">
+        <h2>Live drift: are today’s customers different?</h2>
+        <button class="ghost" id="drift-refresh">Refresh</button>
+      </div>
+
+      <div class="card">
+        <h3>Send live traffic for the demo</h3>
+        <p class="muted">The drift check needs at least 100 recent customers and looks at the last 500. Send a batch of 300 and watch the light.</p>
+        <div class="actions left">
+          <button class="ghost" id="send-normal">Send 300 normal customers</button>
+          <button class="primary" id="send-drifted">Send 300 drifted customers (older, richer)</button>
+        </div>
+        <p class="note" id="send-msg" role="status"></p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card light-card">
+          <h3>Live drift check</h3>
+          <div class="traffic">
+            <div class="light" id="light-drift"><span></span>Drift · PSI over 0.2</div>
+            <div class="light" id="light-warning"><span></span>Warning · 0.1 to 0.2</div>
+            <div class="light" id="light-ok"><span></span>OK · below 0.1</div>
+          </div>
+          <p class="muted" id="drift-window"></p>
+        </div>
+        <div class="card">
+          <h3>PSI per feature (live, last customers)</h3>
+          <ul class="psi-list" id="psi-list"><li class="muted">Waiting for traffic.</li></ul>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- ============================ DRIFT STUDY (step by step) ============================ -->
+    <section class="panel" id="panel-study" role="tabpanel" hidden>
+      <div class="row-head">
+        <h2>Drift study: 10,000 customers in 5 groups</h2>
+        <div class="row-tools">
+          <label class="inline">Scenario
+            <select id="study-scenario">
+              <option value="gradual_drift">Gradual drift</option>
+              <option value="natural">Natural order (control)</option>
+            </select>
+          </label>
+          <button class="ghost" id="study-rerun">Run the study again</button>
+        </div>
+      </div>
+      <p class="lead">We cut our 10,000 customers into 5 groups of 2,000. The model learns from group 1; each next group arrives as “new customers”. We measure drift with PSI, raise an alert above 0.2, and retrain.</p>
+      <p class="note" id="study-run-msg" role="status"></p>
+
+      <div class="card">
+        <div class="slices" id="study-slices"></div>
+        <div class="legend">
+          <span><i class="sw train"></i>trained on</span>
+          <span><i class="sw new"></i>new customers</span>
+          <span><i class="sw future"></i>not arrived yet</span>
+        </div>
+      </div>
+
+      <div class="card" id="study-step">
+        <h3 id="study-title">Ready</h3>
+        <p class="muted" id="study-sub">The model is trained on group 1 (2,000 customers). Press the button to receive the next group.</p>
+
+        <div class="alert" id="study-alert" hidden></div>
+
+        <div class="grid-2" id="study-detail" hidden>
+          <div>
+            <h3>PSI of the new group</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Feature</th><th class="num">vs group 1</th><th class="num">vs all training</th><th>Level</th></tr></thead>
+                <tbody id="study-psi"></tbody>
+              </table>
+            </div>
+            <p class="note">Below 0.1 stable · 0.1–0.2 warning · above 0.2 drift (alert).</p>
+          </div>
+          <div>
+            <h3>Does it hurt the model? (ROC-AUC on the new group)</h3>
+            <div class="scores">
+              <div class="score"><p class="stat-label">Model retrained every step</p><p class="stat-value" id="study-retrained">–</p><p class="stat-sub" id="study-retrained-sub"></p></div>
+              <div class="score b"><p class="stat-label">Model trained once, never retrained</p><p class="stat-value" id="study-stale">–</p><p class="stat-sub">trained on group 1 only</p></div>
+            </div>
+            <p class="note" id="study-gap"></p>
+            <img id="study-plot" alt="Distributions of Age, Balance, CreditScore and EstimatedSalary: group 1, the training data and the new group" hidden>
+          </div>
+        </div>
+
+        <div class="actions left">
+          <button class="primary" id="study-next">Receive the next group (group 2)</button>
+          <button class="ghost" id="study-reset">Start over</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Whole study at a glance</h3>
+        <img id="drift-plot" alt="Drift study comparison: PSI and ROC-AUC per step for the natural-order control and the gradual-drift scenario" hidden>
+        <p class="muted" id="drift-plot-missing" hidden>No drift study results on this service yet (run <code>make drift-study</code>).</p>
+      </div>
+    </section>
+
+    <!-- ============================ ALL ENDPOINTS ============================ -->
+    <section class="panel" id="panel-endpoints" role="tabpanel" hidden>
+      <div class="row-head">
+        <h2>All API endpoints</h2>
+        <a class="ghost" href="../docs" target="_blank" rel="noopener">Open Swagger /docs</a>
+      </div>
+      <p class="lead">Every endpoint of the service. Press <b>Try it</b> to call it live and see the real response.</p>
+      <div class="endpoints" id="endpoint-list"></div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>Gehna Bhatia · M. Zayed Nauman</span>
+    <a href="../docs">API docs</a>
+  </footer>
+
+  <script src="app.js?v=4"></script>
+</body>
+</html>
