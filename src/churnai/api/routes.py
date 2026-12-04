@@ -93,6 +93,7 @@ def home(request: Request) -> dict[str, Any]:
     return {
         "service": "ChurnAI churn prediction API",
         "build": request.app.state.build,
+        "ui": "/ui/",
         "docs": "/docs",
         "health": "/health",
         "stats": "/stats",

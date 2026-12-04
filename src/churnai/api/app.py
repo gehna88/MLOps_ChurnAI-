@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.routing import Match
 
 from churnai import __version__
@@ -41,10 +43,19 @@ ENV_BUILD = "CHURNAI_BUILD"
 LOCAL_BUILD = "local"
 MS_PER_SECOND = 1000.0
 UNMATCHED_ROUTE = "unmatched"
+# The web dashboard (plain HTML, CSS and JavaScript) served at /ui/ by this same app, so it
+# calls the API on the same origin, locally and on Azure, with no extra server.
+UI_PATH = "/ui"
+STATIC_DIR = Path(__file__).parent / "static"
 
 
 def _route_template(request: Request) -> str:
     """Use the route template (e.g. /predict) rather than the raw URL to bound cardinality."""
+    path = request.scope.get("path", "")
+    # Dashboard files (/ui/app.js, ...) count as one route. They are checked by path because,
+    # once the mounted static app has run, the mount no longer matches the rewritten scope.
+    if path == UI_PATH or path.startswith(f"{UI_PATH}/"):
+        return UI_PATH
     for route in request.app.router.routes:
         match, _ = route.matches(request.scope)
         if match is Match.FULL:
@@ -141,6 +152,13 @@ def create_app(
     app.include_router(router)
     app.include_router(drift.router)
     app.include_router(ab_results.router)
+
+    @app.get(UI_PATH, include_in_schema=False)
+    def ui_redirect() -> RedirectResponse:
+        # The page links its CSS and JS relatively, so it must be served from /ui/.
+        return RedirectResponse(url=f"{UI_PATH}/")
+
+    app.mount(UI_PATH, StaticFiles(directory=STATIC_DIR, html=True), name="ui")
 
     @app.middleware("http")
     async def observe_requests(

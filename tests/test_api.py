@@ -124,6 +124,22 @@ def test_home_points_to_docs_health_and_stats(client: TestClient) -> None:
     assert (body["docs"], body["health"], body["stats"]) == ("/docs", "/health", "/stats")
 
 
+def test_dashboard_is_served_at_ui(client: TestClient) -> None:
+    """The web dashboard and its assets come from the same app, so it calls the API same-origin."""
+    redirect = client.get("/ui", follow_redirects=False)
+    assert redirect.status_code == 307
+    assert redirect.headers["location"] == "/ui/"
+    page = client.get("/ui/")
+    assert page.status_code == 200
+    assert "ChurnAI" in page.text
+    for asset in ("app.js", "styles.css"):
+        assert client.get(f"/ui/{asset}").status_code == 200
+    assert client.get("/").json()["ui"] == "/ui/"
+    routes = client.get("/stats").json()["requests_by_route"]
+    assert "unmatched" not in routes
+    assert routes["/ui"] >= 3
+
+
 def test_azure_warmup_probe_is_ok_and_not_counted(client: TestClient) -> None:
     assert client.get("/robots933456.txt").status_code == 200
     body = client.get("/stats").json()
